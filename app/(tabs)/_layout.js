@@ -1,6 +1,5 @@
 import React from 'react';
 import { Tabs } from 'expo-router';
-import FloatingTabBar from '../../components/FloatingTabBar';
 import { useAppTheme } from '../../components/ThemeContext';
 
 export default function TabsLayout() {
@@ -9,9 +8,11 @@ export default function TabsLayout() {
   return (
     <Tabs
       initialRouteName="library"
-      tabBar={(props) => <FloatingTabBar {...props} />}
+      // No custom tabBar — the floating bottom tab bar has been removed.
+      // Navigation to Settings is handled via the gear icon in each screen's header.
       screenOptions={{
         headerShown: false,
+        tabBarStyle: { display: 'none' },
         sceneStyle: { backgroundColor: colors.screenBg },
       }}
     >

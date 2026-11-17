@@ -44,10 +44,10 @@ export async function getAnnotationsForBook(bookId) {
 /**
  * Adds a new highlight or note for a specific book.
  * @param {string} bookId
- * @param {object} param1 { text, note, color, chapterIndex }
+ * @param {object} param1 { text, note, color, chapterIndex, coords, page }
  * @returns {Promise<object>} The newly created annotation object
  */
-export async function addAnnotation(bookId, { text, note = '', color = '#ffe06680', chapterIndex = 0 }) {
+export async function addAnnotation(bookId, { text, note = '', color = '#ffe06680', chapterIndex = 0, coords = null, page = null }) {
   if (!bookId || !text) throw new Error('bookId and selected text are required to add an annotation');
 
   try {
@@ -60,6 +60,8 @@ export async function addAnnotation(bookId, { text, note = '', color = '#ffe0668
       note: (note || '').trim(),
       color: color || '#ffe06680',
       chapterIndex: Number(chapterIndex) || 0,
+      page: page !== null && page !== undefined ? Number(page) : (Number(chapterIndex) || 1),
+      coords: coords || null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };

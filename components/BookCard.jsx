@@ -43,7 +43,7 @@ export default function BookCard({ book, progress = null, onSelectBook }) {
         )}
       </View>
 
-      <Text numberOfLines={1} style={[styles.title, { color: colors.primaryText }]}>
+      <Text numberOfLines={2} ellipsizeMode="tail" style={[styles.title, { color: colors.primaryText }]}>
         {book.title}
       </Text>
       <Text numberOfLines={1} style={[styles.author, { color: colors.secondaryText }]}>

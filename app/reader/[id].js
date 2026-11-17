@@ -42,9 +42,10 @@ import {
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 // ─── Lightweight Page-by-Page PDF Viewer HTML Generator ───────────────────────
-function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1 }) {
+function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotations = [] }) {
   const safeInitialPage = Math.max(1, parseInt(initialPage, 10) || 1);
   const safeTitle = (title || 'PDF Document').replace(/"/g, '&quot;');
+  const annotationsJson = JSON.stringify(annotations || []);
 
   return `<!DOCTYPE html>
 <html>
@@ -131,6 +132,16 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1 }) {
       mix-blend-mode: multiply !important;
       border-bottom: 2px solid #EAB308 !important;
       border-radius: 3px !important;
+    }
+    @keyframes bluePulse {
+      0%, 100% { background-color: rgba(37, 99, 235, 0.15) !important; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.4); }
+      50% { background-color: rgba(37, 99, 235, 0.55) !important; box-shadow: 0 0 8px 3px rgba(37, 99, 235, 0.8); }
+    }
+    .temp-blue-flash {
+      animation: bluePulse 0.6s ease-in-out infinite !important;
+      border-radius: 3px !important;
+      z-index: 9999 !important;
+      mix-blend-mode: normal !important;
     }
     #loading-view {
       display: flex;
@@ -221,6 +232,81 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1 }) {
       var isRendering = false;
       var pagePending = null;
       var thumbnailCaptured = false;
+      var pdfAnnotations = ${annotationsJson};
+
+      function applyPageHighlights(pageNum, container) {
+        if (!pdfAnnotations || !pdfAnnotations.length || !container) return;
+        var pageAnns = pdfAnnotations.filter(function(a) {
+          var p = a.page !== undefined ? a.page : a.chapterIndex;
+          return Number(p) === Number(pageNum);
+        });
+        pageAnns.forEach(function(ann) {
+          if (!ann.text) return;
+          var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+          var node;
+          while ((node = walker.nextNode())) {
+            var idx = node.nodeValue.indexOf(ann.text);
+            if (idx !== -1) {
+              var before = node.nodeValue.substring(0, idx);
+              var match  = node.nodeValue.substring(idx, idx + ann.text.length);
+              var after  = node.nodeValue.substring(idx + ann.text.length);
+
+              var span = document.createElement('span');
+              span.className = 'highlight';
+              span.setAttribute('data-ann-id', String(ann.id));
+              span.setAttribute('data-highlight-id', String(ann.id));
+              span.style.backgroundColor = 'rgba(255, 224, 102, 0.45)';
+              span.style.borderBottom = '2px solid #EAB308';
+              span.style.borderRadius = '3px';
+              span.style.cursor = 'pointer';
+              span.textContent = match;
+
+              var frag = document.createDocumentFragment();
+              if (before) frag.appendChild(document.createTextNode(before));
+              frag.appendChild(span);
+              if (after) frag.appendChild(document.createTextNode(after));
+              node.parentNode.replaceChild(frag, node);
+              break;
+            }
+          }
+        });
+      }
+
+      window.__applyHighlight = function(ann) {
+        pdfAnnotations.push(ann);
+        var curLayer = pagesContainer.querySelector('.textLayer');
+        if (curLayer) applyPageHighlights(currentPage, curLayer);
+      };
+
+      window.__flashHighlight = function(id) {
+        if (!id) return;
+        var safeId = String(id);
+        function findAndFlash(attempts) {
+          var target = document.querySelector('[data-highlight-id="' + safeId + '"]') ||
+                       document.querySelector('[data-ann-id="' + safeId + '"]') ||
+                       document.getElementById(safeId);
+          if (!target) {
+            var all = document.querySelectorAll('.highlight');
+            for (var i = 0; i < all.length; i++) {
+              if (String(all[i].getAttribute('data-highlight-id')) === safeId ||
+                  String(all[i].getAttribute('data-ann-id')) === safeId) {
+                target = all[i];
+                break;
+              }
+            }
+          }
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            target.classList.add('temp-blue-flash');
+            setTimeout(function() {
+              target.classList.remove('temp-blue-flash');
+            }, 3500);
+          } else if (attempts > 0) {
+            setTimeout(function() { findAndFlash(attempts - 1); }, 150);
+          }
+        }
+        findAndFlash(5);
+      };
 
       var loadingView = document.getElementById('loading-view');
       var pagesContainer = document.getElementById('pages-container');
@@ -304,13 +390,20 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1 }) {
 
               wrapper.appendChild(textLayerDiv);
 
-              pdfjsLib.renderTextLayer({
+              var textLayerTask = pdfjsLib.renderTextLayer({
                 textContent:   textContent,
                 container:     textLayerDiv,
                 viewport:      viewport,
                 textDivs:      [],
                 enhanceTextSelection: true,
               });
+              if (textLayerTask && textLayerTask.promise) {
+                textLayerTask.promise.then(function() {
+                  applyPageHighlights(num, textLayerDiv);
+                });
+              } else {
+                applyPageHighlights(num, textLayerDiv);
+              }
             }).catch(function() { /* text layer optional – silently skip */ });
 
             if (pagePending !== null) {
@@ -498,6 +591,7 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
         var span = document.createElement('span');
         span.className = 'highlight';
         span.setAttribute('data-ann-id', ann.id);
+        span.setAttribute('data-highlight-id', String(ann.id));
         span.style.backgroundColor = '#ffe06680';
         span.style.borderBottom = '2px solid #ffd700';
         span.style.borderRadius = '2px';
@@ -536,6 +630,36 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
   window.__jumpToChapter = function(idx) {
     var el = document.querySelector('[data-chapter="' + idx + '"]');
     if (el) el.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  window.__flashHighlight = function(id) {
+    if (!id) return;
+    var safeId = String(id);
+    function findAndFlash(attempts) {
+      var target = document.querySelector('[data-highlight-id="' + safeId + '"]') ||
+                   document.querySelector('[data-ann-id="' + safeId + '"]') ||
+                   document.getElementById(safeId);
+      if (!target) {
+        var all = document.querySelectorAll('.highlight');
+        for (var i = 0; i < all.length; i++) {
+          if (String(all[i].getAttribute('data-highlight-id')) === safeId ||
+              String(all[i].getAttribute('data-ann-id')) === safeId) {
+            target = all[i];
+            break;
+          }
+        }
+      }
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('temp-blue-flash');
+        setTimeout(function() {
+          target.classList.remove('temp-blue-flash');
+        }, 3500);
+      } else if (attempts > 0) {
+        setTimeout(function() { findAndFlash(attempts - 1); }, 150);
+      }
+    }
+    findAndFlash(5);
   };
 
   // Active selection listener (150ms debounce prevents Android WebView from
@@ -656,6 +780,16 @@ hr.chapter-sep {
   border-radius: 3px !important;
   cursor: pointer;
 }
+@keyframes bluePulse {
+  0%, 100% { background-color: rgba(37, 99, 235, 0.15) !important; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.4); }
+  50% { background-color: rgba(37, 99, 235, 0.55) !important; box-shadow: 0 0 8px 3px rgba(37, 99, 235, 0.8); }
+}
+.temp-blue-flash {
+  animation: bluePulse 0.6s ease-in-out infinite !important;
+  border-radius: 3px !important;
+  z-index: 9999 !important;
+  mix-blend-mode: normal !important;
+}
 ::selection      { background-color: rgba(180, 213, 254, 0.5) !important; mix-blend-mode: multiply !important; }
 ::-moz-selection { background-color: rgba(180, 213, 254, 0.5) !important; mix-blend-mode: multiply !important; }
 </style>
@@ -670,7 +804,7 @@ hr.chapter-sep {
 // ─── Main Reader Screen ─────────────────────────────────────────────────────
 
 export default function ReaderScreen() {
-  const { id } = useLocalSearchParams();
+  const { id, flashHighlightId, highlightId, page } = useLocalSearchParams();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { isDark, colors } = useAppTheme();
@@ -692,6 +826,8 @@ export default function ReaderScreen() {
   } = useReaderStore();
 
   const webViewRef = useRef(null);
+  const flashTimerRef = useRef(null);
+  const flashStartTimerRef = useRef(null);
 
   const [book, setBook] = useState(null);
   const [isPdf, setIsPdf] = useState(false);
@@ -703,12 +839,115 @@ export default function ReaderScreen() {
   // Active selection for floating native action bar
   const [selectionData, setSelectionData] = useState(null);
 
+  // Active flash highlight ID (temporary blue highlight flash on jump)
+  const [flashingHighlightId, setFlashingHighlightId] = useState(null);
+
   // Annotations
   const [annotations, setAnnotations] = useState([]);
   const [noteModalVisible, setNoteModalVisible] = useState(false);
   const [pendingText, setPendingText] = useState('');
   const [pendingPageNumber, setPendingPageNumber] = useState(1);
   const [noteInput, setNoteInput] = useState('');
+
+  // ── Trigger Highlight Flash Function ──────────────────────────────────────
+  const triggerHighlightFlash = useCallback((rawId) => {
+    if (!rawId) return;
+    const targetId = String(rawId);
+    setFlashingHighlightId(targetId);
+
+    if (flashStartTimerRef.current) {
+      clearTimeout(flashStartTimerRef.current);
+    }
+    if (flashTimerRef.current) {
+      clearTimeout(flashTimerRef.current);
+    }
+
+    // Delay start of the flash by 450ms after initiating page scroll
+    // so the target page is fully mounted and visible on screen
+    flashStartTimerRef.current = setTimeout(() => {
+      const flashJs = `
+        (function() {
+          var id = ${JSON.stringify(targetId)};
+          if (window.__flashHighlight) {
+            window.__flashHighlight(id);
+          } else {
+            function findAndFlash(attempts) {
+              var target = document.querySelector('[data-highlight-id="' + id + '"]') ||
+                           document.querySelector('[data-ann-id="' + id + '"]') ||
+                           document.getElementById(id);
+              if (!target) {
+                var all = document.querySelectorAll('.highlight');
+                for (var i = 0; i < all.length; i++) {
+                  if (String(all[i].getAttribute('data-highlight-id')) === id ||
+                      String(all[i].getAttribute('data-ann-id')) === id) {
+                    target = all[i];
+                    break;
+                  }
+                }
+              }
+              if (target) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                target.classList.add('temp-blue-flash');
+                setTimeout(function() {
+                  target.classList.remove('temp-blue-flash');
+                }, 3500);
+              } else if (attempts > 0) {
+                setTimeout(function() { findAndFlash(attempts - 1); }, 150);
+              }
+            }
+            findAndFlash(4);
+          }
+        })();
+        true;
+      `;
+      webViewRef.current?.injectJavaScript(flashJs);
+
+      // Automatically stop animation and reset flashingHighlightId to null after 3500ms
+      flashTimerRef.current = setTimeout(() => {
+        setFlashingHighlightId(null);
+      }, 3500);
+    }, 450);
+  }, []);
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      if (flashStartTimerRef.current) clearTimeout(flashStartTimerRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  // ── Handle flashHighlightId from route params (e.g. from Library screen) ──
+  useEffect(() => {
+    const targetId = flashHighlightId || highlightId;
+    if (targetId && !loading && webViewSource) {
+      triggerHighlightFlash(String(targetId));
+      // Clear flashHighlightId from params so it does not re-trigger on normal re-renders
+      try {
+        router.setParams({ flashHighlightId: undefined, highlightId: undefined });
+      } catch (e) {
+        // Safe fallback
+      }
+    }
+  }, [flashHighlightId, highlightId, loading, webViewSource, triggerHighlightFlash]);
+
+  // ── Dynamic Page Jump when page param changes ─────────────────────────────
+  useEffect(() => {
+    if (page && webViewRef.current) {
+      const p = parseInt(page, 10);
+      if (p) {
+        if (isPdf) {
+          webViewRef.current.injectJavaScript(
+            `if (window.__jumpToPage) { window.__jumpToPage(${p}); } true;`
+          );
+        } else {
+          webViewRef.current.injectJavaScript(
+            `if (window.__jumpToChapter) { window.__jumpToChapter(${p}); } true;`
+          );
+        }
+      }
+    }
+  }, [page, isPdf]);
 
   // Annotation detail popup
   const [annotPopupVisible, setAnnotPopupVisible] = useState(false);
@@ -770,17 +1009,19 @@ export default function ReaderScreen() {
         setLoadingStatus('Initializing PDF viewer...');
         const fileUri = localPath.startsWith('file://') ? localPath : `file://${localPath}`;
 
-        // Restore the last page the user was on
+        // Restore the last page the user was on (or jumped to via params)
+        const paramPage = page ? parseInt(page, 10) : null;
         const savedProgress = readingProgress[id];
-        const lastPage = savedProgress?.currentPage
+        const lastPage = paramPage || (savedProgress?.currentPage
           ? savedProgress.currentPage + 1   // currentPage is 0-based in store
-          : storeBook.lastPage || 1;
+          : storeBook.lastPage || 1);
 
         const pdfHtml = buildPdfViewerHtml({
           fileUri,
           themeObj: READER_THEMES[theme] || READER_THEMES.sepia,
           title: storeBook.title,
           initialPage: lastPage,
+          annotations: savedAnnotations,
         });
 
         if (mounted) {
@@ -924,6 +1165,8 @@ export default function ReaderScreen() {
         note: '',
         color: '#ffe06680',
         chapterIndex: selectionData.pageNumber || 0,
+        page: selectionData.pageNumber || 1,
+        coords: selectionData.coords,
       });
       setAnnotations((prev) => [ann, ...prev]);
       webViewRef.current?.injectJavaScript(
@@ -954,6 +1197,8 @@ export default function ReaderScreen() {
         note: noteInput.trim(),
         color: '#ffe06680',
         chapterIndex: pendingPageNumber || 0,
+        page: pendingPageNumber || 1,
+        coords: selectionData?.coords,
       });
       setAnnotations((prev) => [ann, ...prev]);
       webViewRef.current?.injectJavaScript(
@@ -971,17 +1216,22 @@ export default function ReaderScreen() {
   // ── Jump to Annotation in Document ────────────────────────────────────────
   const handleJumpToAnnotation = (ann) => {
     setAnnotListVisible(false);
+    const targetPage = ann.page !== undefined ? ann.page : (ann.chapterIndex || 1);
+    const targetHighlightId = String(ann.id);
+
+    // 1. Scroll to target page in WebView
     if (isPdf) {
-      const pageNum = ann.chapterIndex || 1;
       webViewRef.current?.injectJavaScript(
-        `if (window.__jumpToPage) { window.__jumpToPage(${pageNum}); } true;`
+        `if (window.__jumpToPage) { window.__jumpToPage(${targetPage}); } true;`
       );
     } else {
-      const chapIndex = ann.chapterIndex || 0;
       webViewRef.current?.injectJavaScript(
-        `if (window.__jumpToChapter) { window.__jumpToChapter(${chapIndex}); } true;`
+        `if (window.__jumpToChapter) { window.__jumpToChapter(${targetPage}); } true;`
       );
     }
+
+    // 2. Directly trigger the blue highlight flash
+    triggerHighlightFlash(targetHighlightId);
   };
 
   // ── Update / Delete annotation ────────────────────────────────────────────
@@ -1152,6 +1402,7 @@ export default function ReaderScreen() {
           showsVerticalScrollIndicator={false}
         />
       )}
+
 
       {/* ── Sleek Native Floating Action Bar over WebView on Selection ─── */}
       {selectionData && (
