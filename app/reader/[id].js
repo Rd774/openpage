@@ -13,12 +13,14 @@ import {
   KeyboardAvoidingView,
   Platform,
   Dimensions,
+  AppState,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { WebView } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useKeepAwake } from 'expo-keep-awake';
 
 import { READER_THEMES, ACCENT_COLOR, ACCENT_TEXT_COLOR, useAppTheme } from '../../components/ThemeContext';
 import { useReaderStore } from '../../store/useReaderStore';
@@ -28,6 +30,7 @@ import {
   updateAnnotation,
   deleteAnnotation,
 } from '../../services/annotationStorage';
+import { playPageTurnSound, unloadPageTurnSound } from '../../services/audioService';
 import { updateBookThumbnail } from '../../services/libraryStorage';
 import { loadDynamicBookChapters, parseEpubFromBase64, parseTextContent, isPdfDocument } from '../../services/bookParser';
 import {
@@ -42,10 +45,11 @@ import {
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 // ─── Lightweight Page-by-Page PDF Viewer HTML Generator ───────────────────────
-function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotations = [] }) {
+function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotations = [], bottomInset = 0 }) {
   const safeInitialPage = Math.max(1, parseInt(initialPage, 10) || 1);
   const safeTitle = (title || 'PDF Document').replace(/"/g, '&quot;');
   const annotationsJson = JSON.stringify(annotations || []);
+  const safeBottom = Math.max(38, Math.max(bottomInset || 0, 16) + 38);
 
   return `<!DOCTYPE html>
 <html>
@@ -77,7 +81,7 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
       align-items: center;
       justify-content: center;
       min-height: calc(100vh - 140px);
-      padding: 20px 0 100px 0;
+      padding: 20px 0 ${safeBottom + 70}px 0;
       width: 100%;
     }
     /* Elevated 96% viewport card with rich drop shadow */
@@ -126,22 +130,29 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
     }
     ::selection      { background: rgba(180, 213, 254, 0.5) !important; mix-blend-mode: multiply !important; }
     ::-moz-selection { background: rgba(180, 213, 254, 0.5) !important; mix-blend-mode: multiply !important; }
-    /* PDF text-layer highlighted spans */
+    /* PDF text-layer highlighted spans (transparent so no permanent yellow stripe) */
     .highlight {
-      background-color: rgba(255, 224, 102, 0.45) !important;
-      mix-blend-mode: multiply !important;
-      border-bottom: 2px solid #EAB308 !important;
+      background-color: transparent !important;
+      border-bottom: none !important;
       border-radius: 3px !important;
+      cursor: pointer;
     }
-    @keyframes bluePulse {
-      0%, 100% { background-color: rgba(37, 99, 235, 0.15) !important; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.4); }
-      50% { background-color: rgba(37, 99, 235, 0.55) !important; box-shadow: 0 0 8px 3px rgba(37, 99, 235, 0.8); }
+    @keyframes bluePulseOverlay {
+      0%   { opacity: 0; }
+      10%  { opacity: 1; }
+      30%  { opacity: 0.3; }
+      50%  { opacity: 1; }
+      70%  { opacity: 0.3; }
+      85%  { opacity: 0.9; }
+      100% { opacity: 0; }
     }
-    .temp-blue-flash {
-      animation: bluePulse 0.6s ease-in-out infinite !important;
-      border-radius: 3px !important;
-      z-index: 9999 !important;
-      mix-blend-mode: normal !important;
+    .blue-flash-overlay {
+      position: absolute;
+      background-color: rgba(37, 99, 235, 0.35);
+      border-radius: 3px;
+      pointer-events: none;
+      z-index: 9999;
+      animation: bluePulseOverlay 3s ease-in-out forwards;
     }
     #loading-view {
       display: flex;
@@ -165,7 +176,8 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
     
     #pdf-bar {
       position: fixed;
-      bottom: 22px;
+      bottom: ${safeBottom}px;
+      bottom: max(${safeBottom}px, calc(38px + env(safe-area-inset-bottom, 0px)));
       left: 50%;
       transform: translateX(-50%);
       display: flex;
@@ -201,6 +213,9 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
       white-space: nowrap;
       min-width: 80px;
       text-align: center;
+      cursor: pointer;
+      padding: 4px 6px;
+      border-radius: 6px;
     }
   </style>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -217,7 +232,14 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
   <div id="pdf-bar">
     <button class="bar-btn" id="prev-page" title="Previous Page">◀</button>
     <button class="bar-btn" id="zoom-out" title="Zoom Out">−</button>
-    <span id="page-status">Page 1 of 1</span>
+    <div id="page-status-wrap" style="display:flex;align-items:center;justify-content:center;min-width:96px;">
+      <span id="page-status" title="Tap to enter page number">Page 1 of 1</span>
+      <form id="page-jump-form" style="display:none;align-items:center;gap:4px;margin:0;padding:0;">
+        <input id="page-jump-input" type="number" min="1" inputmode="numeric" pattern="[0-9]*" style="width:52px;height:26px;border-radius:4px;border:1px solid #7FB5A0;background:#26231F;color:#FFFFFF;text-align:center;font-size:13px;font-weight:700;padding:0;outline:none;" />
+        <span id="page-jump-total" style="font-size:11px;color:#AAA;">/ 1</span>
+        <button id="page-jump-go" type="submit" style="background:#2F5D50;color:#FFFFFF;border:none;border-radius:4px;font-size:11px;font-weight:700;padding:4px 8px;cursor:pointer;">Go</button>
+      </form>
+    </div>
     <button class="bar-btn" id="zoom-in" title="Zoom In">+</button>
     <button class="bar-btn" id="next-page" title="Next Page">▶</button>
   </div>
@@ -240,34 +262,208 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
           var p = a.page !== undefined ? a.page : a.chapterIndex;
           return Number(p) === Number(pageNum);
         });
+
         pageAnns.forEach(function(ann) {
-          if (!ann.text) return;
-          var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
-          var node;
-          while ((node = walker.nextNode())) {
-            var idx = node.nodeValue.indexOf(ann.text);
-            if (idx !== -1) {
-              var before = node.nodeValue.substring(0, idx);
-              var match  = node.nodeValue.substring(idx, idx + ann.text.length);
-              var after  = node.nodeValue.substring(idx + ann.text.length);
+          if (!ann.text && !ann.coords) return;
+          var safeId = String(ann.id);
+          var matched = false;
 
-              var span = document.createElement('span');
-              span.className = 'highlight';
-              span.setAttribute('data-ann-id', String(ann.id));
-              span.setAttribute('data-highlight-id', String(ann.id));
-              span.style.backgroundColor = 'rgba(255, 224, 102, 0.45)';
-              span.style.borderBottom = '2px solid #EAB308';
-              span.style.borderRadius = '3px';
-              span.style.cursor = 'pointer';
-              span.textContent = match;
+          if (ann.text) {
+            var targetText = ann.text.trim();
+            // 1. Single text node match
+            var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+            var node;
+            while ((node = walker.nextNode())) {
+              var idx = node.nodeValue.indexOf(targetText);
+              if (idx !== -1) {
+                var before = node.nodeValue.substring(0, idx);
+                var match  = node.nodeValue.substring(idx, idx + targetText.length);
+                var after  = node.nodeValue.substring(idx + targetText.length);
 
-              var frag = document.createDocumentFragment();
-              if (before) frag.appendChild(document.createTextNode(before));
-              frag.appendChild(span);
-              if (after) frag.appendChild(document.createTextNode(after));
-              node.parentNode.replaceChild(frag, node);
-              break;
+                var span = document.createElement('span');
+                span.className = 'highlight';
+                span.setAttribute('data-ann-id', safeId);
+                span.setAttribute('data-highlight-id', safeId);
+                span.style.cursor = 'pointer';
+                span.textContent = match;
+
+                span.addEventListener('click', function(e) {
+                  e.stopPropagation();
+                  window.ReactNativeWebView.postMessage(JSON.stringify({
+                    type: 'SHOW_ANNOTATION',
+                    annotationId: ann.id,
+                    text: ann.text,
+                    note: ann.note || '',
+                  }));
+                });
+
+                var frag = document.createDocumentFragment();
+                if (before) frag.appendChild(document.createTextNode(before));
+                frag.appendChild(span);
+                if (after) frag.appendChild(document.createTextNode(after));
+                node.parentNode.replaceChild(frag, node);
+                matched = true;
+                break;
+              }
             }
+
+            // 2. Multi-span match across PDF.js textLayer spans covering every word from first to last
+            if (!matched) {
+              var spans = Array.prototype.slice.call(container.querySelectorAll('span'));
+              var leafSpans = spans.filter(function(s) { return !s.querySelector('span'); });
+              if (leafSpans.length === 0) leafSpans = spans;
+
+              var charStream = [];
+              leafSpans.forEach(function(s) {
+                var text = s.textContent || '';
+                for (var i = 0; i < text.length; i++) {
+                  charStream.push({ char: text[i], span: s, offset: i });
+                }
+                if (text.length > 0 && !/\s$/.test(text)) {
+                  charStream.push({ char: ' ', span: s, offset: text.length });
+                }
+              });
+
+              var collapsedStream = '';
+              var streamMap = [];
+              for (var i = 0; i < charStream.length; i++) {
+                var c = charStream[i].char;
+                if (/[\s\u00A0\u200B\u200E\u200F\u00AD]/.test(c)) {
+                  c = ' ';
+                } else if (c === '\u2018' || c === '\u2019') {
+                  c = "'";
+                } else if (c === '\u201C' || c === '\u201D') {
+                  c = '"';
+                }
+
+                if (c === ' ') {
+                  if (collapsedStream.length > 0 && collapsedStream[collapsedStream.length - 1] !== ' ') {
+                    collapsedStream += ' ';
+                    streamMap.push(i);
+                  }
+                } else {
+                  collapsedStream += c;
+                  streamMap.push(i);
+                }
+              }
+
+              function normStr(str) {
+                return (str || '')
+                  .replace(/[\u2018\u2019]/g, "'")
+                  .replace(/[\u201C\u201D]/g, '"')
+                  .replace(/[\s\u00A0\u200B\u200E\u200F\u00AD]+/g, ' ')
+                  .trim();
+              }
+
+              var cleanTarget = normStr(targetText);
+              var matchIdx = collapsedStream.indexOf(cleanTarget);
+              var endStreamIdx = -1;
+
+              if (matchIdx !== -1) {
+                endStreamIdx = matchIdx + cleanTarget.length - 1;
+              } else {
+                // Phrase fallback: match from the first words to the last words (zero truncation)
+                var words = cleanTarget.split(' ').filter(Boolean);
+                if (words.length >= 2) {
+                  var headPhrase = words.slice(0, Math.min(3, words.length)).join(' ');
+                  var tailPhrase = words.slice(-Math.min(3, words.length)).join(' ');
+                  var hIdx = collapsedStream.indexOf(headPhrase);
+                  var tIdx = collapsedStream.lastIndexOf(tailPhrase);
+                  if (hIdx !== -1 && tIdx !== -1 && tIdx >= hIdx) {
+                    matchIdx = hIdx;
+                    endStreamIdx = tIdx + tailPhrase.length - 1;
+                  }
+                }
+              }
+
+              if (matchIdx !== -1 && endStreamIdx !== -1 && endStreamIdx < streamMap.length) {
+                var startCharIdx = streamMap[matchIdx];
+                var endCharIdx = streamMap[endStreamIdx];
+                var touchedSpans = new Map();
+
+                for (var ci = startCharIdx; ci <= endCharIdx; ci++) {
+                  var info = charStream[ci];
+                  if (!info || !info.span) continue;
+                  if (!touchedSpans.has(info.span)) {
+                    touchedSpans.set(info.span, { minOffset: info.offset, maxOffset: info.offset });
+                  } else {
+                    var entry = touchedSpans.get(info.span);
+                    if (info.offset < entry.minOffset) entry.minOffset = info.offset;
+                    if (info.offset > entry.maxOffset) entry.maxOffset = info.offset;
+                  }
+                }
+
+                touchedSpans.forEach(function(entry, s) {
+                  var sText = s.textContent || '';
+                  var localStart = Math.min(entry.minOffset, sText.length);
+                  var localEnd = Math.min(sText.length, entry.maxOffset + 1);
+                  if (localStart >= localEnd) return;
+
+                  if (localStart > 0 || localEnd < sText.length) {
+                    var before = sText.substring(0, localStart);
+                    var matchPart = sText.substring(localStart, localEnd);
+                    var after = sText.substring(localEnd);
+                    var hSpan = document.createElement('span');
+                    hSpan.className = 'highlight';
+                    hSpan.setAttribute('data-ann-id', safeId);
+                    hSpan.setAttribute('data-highlight-id', safeId);
+                    hSpan.style.cursor = 'pointer';
+                    hSpan.textContent = matchPart;
+                    hSpan.addEventListener('click', function(e) {
+                      e.stopPropagation();
+                      window.ReactNativeWebView.postMessage(JSON.stringify({
+                        type: 'SHOW_ANNOTATION',
+                        annotationId: ann.id,
+                        text: ann.text,
+                        note: ann.note || '',
+                      }));
+                    });
+
+                    var frag = document.createDocumentFragment();
+                    if (before) frag.appendChild(document.createTextNode(before));
+                    frag.appendChild(hSpan);
+                    if (after) frag.appendChild(document.createTextNode(after));
+                    s.textContent = '';
+                    s.appendChild(frag);
+                  } else {
+                    s.classList.add('highlight');
+                    s.setAttribute('data-ann-id', safeId);
+                    s.setAttribute('data-highlight-id', safeId);
+                    s.style.cursor = 'pointer';
+                    s.addEventListener('click', function(e) {
+                      e.stopPropagation();
+                      window.ReactNativeWebView.postMessage(JSON.stringify({
+                        type: 'SHOW_ANNOTATION',
+                        annotationId: ann.id,
+                        text: ann.text,
+                        note: ann.note || '',
+                      }));
+                    });
+                  }
+                  matched = true;
+                });
+              }
+            }
+          }
+
+          // 3. Fallback coordinate box if text node did not match
+          if (!matched && ann.coords && (ann.coords.y || ann.coords.top)) {
+            var box = document.createElement('div');
+            box.className = 'highlight';
+            box.setAttribute('data-ann-id', safeId);
+            box.setAttribute('data-highlight-id', safeId);
+            box.style.position = 'absolute';
+            var cY = ann.coords.top || ann.coords.y || 0;
+            var cX = ann.coords.left !== undefined ? ann.coords.left : ((ann.coords.x || 0) - (ann.coords.width || 120) / 2);
+            box.style.top = Math.max(0, cY) + 'px';
+            box.style.left = Math.max(0, cX) + 'px';
+            box.style.width = Math.min(window.innerWidth || 360, Math.max(30, ann.coords.width || 120)) + 'px';
+            box.style.height = Math.max(16, ann.coords.height || 24) + 'px';
+            box.style.backgroundColor = 'transparent';
+            box.style.borderBottom = 'none';
+            box.style.pointerEvents = 'auto';
+            box.style.cursor = 'pointer';
+            container.appendChild(box);
           }
         });
       }
@@ -281,39 +477,80 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
       window.__flashHighlight = function(id) {
         if (!id) return;
         var safeId = String(id);
+        window.__pendingFlashId = safeId;
+
+        // Remove any existing flash overlays
+        var old = document.querySelectorAll('.blue-flash-overlay');
+        for (var r = 0; r < old.length; r++) old[r].parentNode.removeChild(old[r]);
+
         function findAndFlash(attempts) {
-          var target = document.querySelector('[data-highlight-id="' + safeId + '"]') ||
-                       document.querySelector('[data-ann-id="' + safeId + '"]') ||
-                       document.getElementById(safeId);
-          if (!target) {
+          var targets = document.querySelectorAll('[data-highlight-id="' + safeId + '"], [data-ann-id="' + safeId + '"]');
+          if (!targets || targets.length === 0) {
             var all = document.querySelectorAll('.highlight');
             for (var i = 0; i < all.length; i++) {
               if (String(all[i].getAttribute('data-highlight-id')) === safeId ||
                   String(all[i].getAttribute('data-ann-id')) === safeId) {
-                target = all[i];
+                targets = [all[i]];
                 break;
               }
             }
           }
-          if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            target.classList.add('temp-blue-flash');
+          if (targets && targets.length > 0) {
+            targets[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+            var overlays = [];
+            // Find the positioned ancestor (.page-container or .textLayer) for overlay positioning
+            var refParent = targets[0].closest('.page-container') || targets[0].closest('.textLayer') || targets[0].parentNode;
+            var parentRect = refParent.getBoundingClientRect();
+
+            for (var t = 0; t < targets.length; t++) {
+              var rects;
+              try {
+                var range = document.createRange();
+                range.selectNodeContents(targets[t]);
+                rects = range.getClientRects();
+              } catch(e) {
+                rects = [targets[t].getBoundingClientRect()];
+              }
+              if (!rects || rects.length === 0) {
+                rects = [targets[t].getBoundingClientRect()];
+              }
+              for (var ri = 0; ri < rects.length; ri++) {
+                var cr = rects[ri];
+                if (cr.width < 1 || cr.height < 1) continue;
+                var div = document.createElement('div');
+                div.className = 'blue-flash-overlay';
+                div.style.top = (cr.top - parentRect.top + refParent.scrollTop) + 'px';
+                div.style.left = (cr.left - parentRect.left + refParent.scrollLeft) + 'px';
+                div.style.width = cr.width + 'px';
+                div.style.height = cr.height + 'px';
+                refParent.appendChild(div);
+                overlays.push(div);
+              }
+            }
             setTimeout(function() {
-              target.classList.remove('temp-blue-flash');
-            }, 3500);
+              for (var o = 0; o < overlays.length; o++) {
+                try { overlays[o].parentNode.removeChild(overlays[o]); } catch(e) {}
+              }
+              window.__pendingFlashId = null;
+            }, 3200);
           } else if (attempts > 0) {
             setTimeout(function() { findAndFlash(attempts - 1); }, 150);
           }
         }
-        findAndFlash(5);
+        findAndFlash(12);
       };
 
       var loadingView = document.getElementById('loading-view');
       var pagesContainer = document.getElementById('pages-container');
       var pageStatus = document.getElementById('page-status');
+      var pageStatusWrap = document.getElementById('page-status-wrap');
+      var pageJumpForm = document.getElementById('page-jump-form');
+      var pageJumpInput = document.getElementById('page-jump-input');
+      var pageJumpTotal = document.getElementById('page-jump-total');
 
       function updateStatus() {
         pageStatus.textContent = 'Page ' + currentPage + ' of ' + totalPages;
+        if (pageJumpTotal) pageJumpTotal.textContent = '/ ' + totalPages;
         if (window.ReactNativeWebView) {
           window.ReactNativeWebView.postMessage(JSON.stringify({
             type: 'PDF_PAGE',
@@ -376,6 +613,20 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
 
             // ── Render interactive text layer over the canvas ────────────────
             page.getTextContent().then(function(textContent) {
+              // Extract exact plain text and word count for this specific page
+              try {
+                var pagePlainText = textContent.items.map(function(item) { return item.str || ''; }).join(' ');
+                var words = pagePlainText.trim().split(/\s+/).filter(Boolean);
+                var pageWordCount = words.length;
+                if (window.ReactNativeWebView) {
+                  window.ReactNativeWebView.postMessage(JSON.stringify({
+                    type: 'PAGE_TEXT_EXTRACTED',
+                    page: num,
+                    wordCount: pageWordCount
+                  }));
+                }
+              } catch(e) {}
+
               // Remove any pre-existing text layer for this page
               var oldLayer = wrapper.querySelector('.textLayer');
               if (oldLayer) oldLayer.parentNode.removeChild(oldLayer);
@@ -400,9 +651,27 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
               if (textLayerTask && textLayerTask.promise) {
                 textLayerTask.promise.then(function() {
                   applyPageHighlights(num, textLayerDiv);
+                  if (window.__pendingFlashId) {
+                    window.__flashHighlight(window.__pendingFlashId);
+                  }
+                  if (window.ReactNativeWebView) {
+                    window.ReactNativeWebView.postMessage(JSON.stringify({
+                      type: 'PAGE_RENDERED',
+                      page: num
+                    }));
+                  }
                 });
               } else {
                 applyPageHighlights(num, textLayerDiv);
+                if (window.__pendingFlashId) {
+                  window.__flashHighlight(window.__pendingFlashId);
+                }
+                if (window.ReactNativeWebView) {
+                  window.ReactNativeWebView.postMessage(JSON.stringify({
+                    type: 'PAGE_RENDERED',
+                    page: num
+                  }));
+                }
               }
             }).catch(function() { /* text layer optional – silently skip */ });
 
@@ -441,8 +710,11 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
         queueRenderPage(currentPage);
       }
 
-      window.__jumpToPage = function(num) {
+      window.__jumpToPage = function(num, flashId) {
         var target = parseInt(num, 10);
+        if (flashId) {
+          window.__pendingFlashId = String(flashId);
+        }
         if (target >= 1 && target <= totalPages) {
           currentPage = target;
           queueRenderPage(currentPage);
@@ -451,6 +723,62 @@ function buildPdfViewerHtml({ fileUri, themeObj, title, initialPage = 1, annotat
 
       document.getElementById('prev-page').addEventListener('click', onPrevPage);
       document.getElementById('next-page').addEventListener('click', onNextPage);
+
+      // Interactive Direct Page Input
+      function showJumpInput() {
+        if (!pageStatus || !pageJumpForm || !pageJumpInput) return;
+        pageStatus.style.display = 'none';
+        pageJumpForm.style.display = 'flex';
+        if (pageJumpTotal) pageJumpTotal.textContent = '/ ' + totalPages;
+        pageJumpInput.max = totalPages;
+        pageJumpInput.value = '';
+        pageJumpInput.placeholder = String(currentPage);
+        setTimeout(function() {
+          pageJumpInput.focus();
+          if (pageJumpInput.select) pageJumpInput.select();
+        }, 50);
+      }
+
+      function hideJumpInput() {
+        if (!pageStatus || !pageJumpForm) return;
+        pageJumpForm.style.display = 'none';
+        pageStatus.style.display = 'inline';
+      }
+
+      if (pageStatus) {
+        pageStatus.addEventListener('click', function(e) {
+          e.stopPropagation();
+          showJumpInput();
+        });
+      }
+
+      if (pageJumpForm) {
+        pageJumpForm.addEventListener('submit', function(e) {
+          e.preventDefault();
+          var val = parseInt(pageJumpInput.value.trim(), 10);
+          if (!isNaN(val) && val >= 1 && val <= totalPages) {
+            if (val !== currentPage) {
+              currentPage = val;
+              queueRenderPage(currentPage);
+              if (window.ReactNativeWebView) {
+                window.ReactNativeWebView.postMessage(JSON.stringify({
+                  type: 'PAGE_JUMP_PLAY_SOUND',
+                  page: val
+                }));
+              }
+            }
+            hideJumpInput();
+          } else {
+            hideJumpInput();
+          }
+        });
+      }
+
+      document.addEventListener('click', function(e) {
+        if (pageStatusWrap && !pageStatusWrap.contains(e.target)) {
+          hideJumpInput();
+        }
+      });
 
       document.getElementById('zoom-in').addEventListener('click', function() {
         currentScale = Math.min(3.0, currentScale + 0.25);
@@ -574,6 +902,10 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
 
   function applyHighlight(ann) {
     if (!ann || !ann.text) return;
+    var targetText = ann.text.trim();
+    if (!targetText) return;
+    var safeId = String(ann.id);
+
     var walker = document.createTreeWalker(
       document.getElementById('reader-content'),
       NodeFilter.SHOW_TEXT,
@@ -581,20 +913,18 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
       false
     );
     var node;
+    var matched = false;
     while ((node = walker.nextNode())) {
-      var idx = node.nodeValue.indexOf(ann.text);
+      var idx = node.nodeValue.indexOf(targetText);
       if (idx !== -1) {
         var before = node.nodeValue.substring(0, idx);
-        var match  = node.nodeValue.substring(idx, idx + ann.text.length);
-        var after  = node.nodeValue.substring(idx + ann.text.length);
+        var match  = node.nodeValue.substring(idx, idx + targetText.length);
+        var after  = node.nodeValue.substring(idx + targetText.length);
 
         var span = document.createElement('span');
         span.className = 'highlight';
-        span.setAttribute('data-ann-id', ann.id);
-        span.setAttribute('data-highlight-id', String(ann.id));
-        span.style.backgroundColor = '#ffe06680';
-        span.style.borderBottom = '2px solid #ffd700';
-        span.style.borderRadius = '2px';
+        span.setAttribute('data-ann-id', safeId);
+        span.setAttribute('data-highlight-id', safeId);
         span.style.cursor = 'pointer';
         span.textContent = match;
 
@@ -613,13 +943,148 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
         frag.appendChild(span);
         if (after) frag.appendChild(document.createTextNode(after));
         node.parentNode.replaceChild(frag, node);
+        matched = true;
         break;
+      }
+    }
+
+    if (!matched) {
+      var contentRoot = document.getElementById('reader-content');
+      if (contentRoot) {
+        var walker2 = document.createTreeWalker(contentRoot, NodeFilter.SHOW_TEXT, null, false);
+        var textNodes = [];
+        var tNode;
+        while ((tNode = walker2.nextNode())) {
+          if (tNode.nodeValue) textNodes.push(tNode);
+        }
+
+        var charStream = [];
+        textNodes.forEach(function(tn) {
+          var val = tn.nodeValue || '';
+          for (var i = 0; i < val.length; i++) {
+            charStream.push({ char: val[i], node: tn, offset: i });
+          }
+          if (val.length > 0 && !/\s$/.test(val)) {
+            charStream.push({ char: ' ', node: tn, offset: val.length });
+          }
+        });
+
+        var collapsedStream = '';
+        var streamMap = [];
+        for (var i = 0; i < charStream.length; i++) {
+          var c = charStream[i].char;
+          if (/[\s\u00A0\u200B\u200E\u200F\u00AD]/.test(c)) {
+            c = ' ';
+          } else if (c === '\u2018' || c === '\u2019') {
+            c = "'";
+          } else if (c === '\u201C' || c === '\u201D') {
+            c = '"';
+          }
+          if (c === ' ') {
+            if (collapsedStream.length > 0 && collapsedStream[collapsedStream.length - 1] !== ' ') {
+              collapsedStream += ' ';
+              streamMap.push(i);
+            }
+          } else {
+            collapsedStream += c;
+            streamMap.push(i);
+          }
+        }
+
+        function normStr(str) {
+          return (str || '')
+            .replace(/[\u2018\u2019]/g, "'")
+            .replace(/[\u201C\u201D]/g, '"')
+            .replace(/[\s\u00A0\u200B\u200E\u200F\u00AD]+/g, ' ')
+            .trim();
+        }
+        var cleanTarget = normStr(targetText);
+        var matchIdx = collapsedStream.indexOf(cleanTarget);
+        var endStreamIdx = -1;
+        if (matchIdx !== -1) {
+          endStreamIdx = matchIdx + cleanTarget.length - 1;
+        } else {
+          var words = cleanTarget.split(' ').filter(Boolean);
+          if (words.length >= 2) {
+            var headPhrase = words.slice(0, Math.min(3, words.length)).join(' ');
+            var tailPhrase = words.slice(-Math.min(3, words.length)).join(' ');
+            var hIdx = collapsedStream.indexOf(headPhrase);
+            var tIdx = collapsedStream.lastIndexOf(tailPhrase);
+            if (hIdx !== -1 && tIdx !== -1 && tIdx >= hIdx) {
+              matchIdx = hIdx;
+              endStreamIdx = tIdx + tailPhrase.length - 1;
+            }
+          }
+        }
+
+        if (matchIdx !== -1 && endStreamIdx !== -1 && endStreamIdx < streamMap.length) {
+          var startCharIdx = streamMap[matchIdx];
+          var endCharIdx = streamMap[endStreamIdx];
+          var touched = new Map();
+          for (var ci = startCharIdx; ci <= endCharIdx; ci++) {
+            var info = charStream[ci];
+            if (!info || !info.node) continue;
+            if (!touched.has(info.node)) {
+              touched.set(info.node, { minOffset: info.offset, maxOffset: info.offset });
+            } else {
+              var entry = touched.get(info.node);
+              if (info.offset < entry.minOffset) entry.minOffset = info.offset;
+              if (info.offset > entry.maxOffset) entry.maxOffset = info.offset;
+            }
+          }
+
+          touched.forEach(function(rangeInfo, tn) {
+            var origText = tn.nodeValue || '';
+            var lStart = Math.min(rangeInfo.minOffset, origText.length);
+            var lEnd = Math.min(origText.length, rangeInfo.maxOffset + 1);
+            if (lStart >= lEnd) return;
+
+            var before = origText.substring(0, lStart);
+            var matchPart = origText.substring(lStart, lEnd);
+            var after = origText.substring(lEnd);
+
+            var span = document.createElement('span');
+            span.className = 'highlight';
+            span.setAttribute('data-ann-id', safeId);
+            span.setAttribute('data-highlight-id', safeId);
+            span.style.cursor = 'pointer';
+            span.textContent = matchPart;
+
+            span.addEventListener('click', function(e) {
+              e.stopPropagation();
+              window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'SHOW_ANNOTATION',
+                annotationId: ann.id,
+                text: ann.text,
+                note: ann.note || '',
+              }));
+            });
+
+            var frag = document.createDocumentFragment();
+            if (before) frag.appendChild(document.createTextNode(before));
+            frag.appendChild(span);
+            if (after) frag.appendChild(document.createTextNode(after));
+            if (tn.parentNode) {
+              tn.parentNode.replaceChild(frag, tn);
+            }
+          });
+          matched = true;
+        }
       }
     }
   }
 
   function restoreAllHighlights() {
     annotations.forEach(function(ann) { applyHighlight(ann); });
+    if (window.__pendingFlashId) {
+      window.__flashHighlight(window.__pendingFlashId);
+    }
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'PAGE_RENDERED',
+        page: 1
+      }));
+    }
   }
 
   window.__applyHighlight = function(ann) {
@@ -627,39 +1092,82 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
     applyHighlight(ann);
   };
 
-  window.__jumpToChapter = function(idx) {
+  window.__jumpToChapter = function(idx, flashId) {
+    if (flashId) {
+      window.__pendingFlashId = String(flashId);
+    }
     var el = document.querySelector('[data-chapter="' + idx + '"]');
     if (el) el.scrollIntoView({ behavior: 'smooth' });
+    if (window.__pendingFlashId) {
+      setTimeout(function() {
+        window.__flashHighlight(window.__pendingFlashId);
+      }, 300);
+    }
   };
 
   window.__flashHighlight = function(id) {
     if (!id) return;
     var safeId = String(id);
+    window.__pendingFlashId = safeId;
+
+    // Remove any existing flash overlays
+    var old = document.querySelectorAll('.blue-flash-overlay');
+    for (var r = 0; r < old.length; r++) old[r].parentNode.removeChild(old[r]);
+
     function findAndFlash(attempts) {
-      var target = document.querySelector('[data-highlight-id="' + safeId + '"]') ||
-                   document.querySelector('[data-ann-id="' + safeId + '"]') ||
-                   document.getElementById(safeId);
-      if (!target) {
+      var targets = document.querySelectorAll('[data-highlight-id="' + safeId + '"], [data-ann-id="' + safeId + '"]');
+      if (!targets || targets.length === 0) {
         var all = document.querySelectorAll('.highlight');
         for (var i = 0; i < all.length; i++) {
           if (String(all[i].getAttribute('data-highlight-id')) === safeId ||
               String(all[i].getAttribute('data-ann-id')) === safeId) {
-            target = all[i];
+            targets = [all[i]];
             break;
           }
         }
       }
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        target.classList.add('temp-blue-flash');
+      if (targets && targets.length > 0) {
+        targets[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+        var overlays = [];
+        var refParent = document.getElementById('reader-content') || document.body;
+        var parentRect = refParent.getBoundingClientRect();
+
+        for (var t = 0; t < targets.length; t++) {
+          var rects;
+          try {
+            var range = document.createRange();
+            range.selectNodeContents(targets[t]);
+            rects = range.getClientRects();
+          } catch(e) {
+            rects = [targets[t].getBoundingClientRect()];
+          }
+          if (!rects || rects.length === 0) {
+            rects = [targets[t].getBoundingClientRect()];
+          }
+          for (var ri = 0; ri < rects.length; ri++) {
+            var cr = rects[ri];
+            if (cr.width < 1 || cr.height < 1) continue;
+            var div = document.createElement('div');
+            div.className = 'blue-flash-overlay';
+            div.style.top = (cr.top - parentRect.top + refParent.scrollTop) + 'px';
+            div.style.left = (cr.left - parentRect.left + refParent.scrollLeft) + 'px';
+            div.style.width = cr.width + 'px';
+            div.style.height = cr.height + 'px';
+            refParent.appendChild(div);
+            overlays.push(div);
+          }
+        }
         setTimeout(function() {
-          target.classList.remove('temp-blue-flash');
-        }, 3500);
+          for (var o = 0; o < overlays.length; o++) {
+            try { overlays[o].parentNode.removeChild(overlays[o]); } catch(e) {}
+          }
+          window.__pendingFlashId = null;
+        }, 3200);
       } else if (attempts > 0) {
         setTimeout(function() { findAndFlash(attempts - 1); }, 150);
       }
     }
-    findAndFlash(5);
+    findAndFlash(12);
   };
 
   // Active selection listener (150ms debounce prevents Android WebView from
@@ -716,6 +1224,19 @@ function buildReaderHtml({ chapters, fontSize, fontFamily, lineHeight, marginWid
 
   restoreAllHighlights();
 
+  try {
+    var contentEl = document.getElementById('reader-content');
+    var rawText = (contentEl ? contentEl.innerText : document.body.innerText) || '';
+    var epubWordCount = rawText.trim().split(/\s+/).filter(Boolean).length;
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'PAGE_TEXT_EXTRACTED',
+        page: 1,
+        wordCount: epubWordCount
+      }));
+    }
+  } catch(e) {}
+
   if (${Number(initialProgress) || 0} > 0) {
     setTimeout(function() {
       var docHeight = document.body.scrollHeight - window.innerHeight;
@@ -751,6 +1272,7 @@ html, body {
 }
 /* Enhanced 94% Viewport Width for Reader */
 #reader-content {
+  position: relative;
   width: 94vw;
   max-width: 94%;
   margin: 0 auto;
@@ -774,21 +1296,27 @@ hr.chapter-sep {
   margin: 32px 0;
 }
 .highlight {
-  background-color: rgba(255, 224, 102, 0.45) !important;
-  mix-blend-mode: multiply !important;
-  border-bottom: 2px solid #EAB308 !important;
+  background-color: transparent !important;
+  border-bottom: none !important;
   border-radius: 3px !important;
   cursor: pointer;
 }
-@keyframes bluePulse {
-  0%, 100% { background-color: rgba(37, 99, 235, 0.15) !important; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.4); }
-  50% { background-color: rgba(37, 99, 235, 0.55) !important; box-shadow: 0 0 8px 3px rgba(37, 99, 235, 0.8); }
+@keyframes bluePulseOverlay {
+  0%   { opacity: 0; }
+  10%  { opacity: 1; }
+  30%  { opacity: 0.3; }
+  50%  { opacity: 1; }
+  70%  { opacity: 0.3; }
+  85%  { opacity: 0.9; }
+  100% { opacity: 0; }
 }
-.temp-blue-flash {
-  animation: bluePulse 0.6s ease-in-out infinite !important;
-  border-radius: 3px !important;
-  z-index: 9999 !important;
-  mix-blend-mode: normal !important;
+.blue-flash-overlay {
+  position: absolute;
+  background-color: rgba(37, 99, 235, 0.35);
+  border-radius: 3px;
+  pointer-events: none;
+  z-index: 9999;
+  animation: bluePulseOverlay 3s ease-in-out forwards;
 }
 ::selection      { background-color: rgba(180, 213, 254, 0.5) !important; mix-blend-mode: multiply !important; }
 ::-moz-selection { background-color: rgba(180, 213, 254, 0.5) !important; mix-blend-mode: multiply !important; }
@@ -804,6 +1332,8 @@ hr.chapter-sep {
 // ─── Main Reader Screen ─────────────────────────────────────────────────────
 
 export default function ReaderScreen() {
+  useKeepAwake();
+
   const { id, flashHighlightId, highlightId, page } = useLocalSearchParams();
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -816,6 +1346,7 @@ export default function ReaderScreen() {
     fontSize,
     lineHeight,
     marginWidth,
+    soundEnabled,
     library,
     updateProgress,
     updateBookCover,
@@ -823,11 +1354,48 @@ export default function ReaderScreen() {
     setFontFamily,
     setFontSize,
     setLineHeight,
+    recordPageReadingTime,
+    recordHighlightCreated,
+    recordNoteCreated,
   } = useReaderStore();
 
   const webViewRef = useRef(null);
   const flashTimerRef = useRef(null);
   const flashStartTimerRef = useRef(null);
+  const flashSettleTimerRef = useRef(null);
+  const pendingFlashHighlightIdRef = useRef(null);
+  const currentPageRef = useRef(null);
+  const activePageNumberRef = useRef(1);
+  const pageWordCountsRef = useRef({});
+  const accumulatedPageSecRef = useRef(0);
+  const intervalStartRef = useRef(Date.now());
+  const isTimerRunningRef = useRef(true);
+
+  const pausePageTimer = useCallback(() => {
+    if (isTimerRunningRef.current) {
+      const now = Date.now();
+      const elapsed = (now - intervalStartRef.current) / 1000;
+      accumulatedPageSecRef.current += Math.max(0, elapsed);
+      isTimerRunningRef.current = false;
+    }
+  }, []);
+
+  const resumePageTimer = useCallback(() => {
+    if (!isTimerRunningRef.current) {
+      intervalStartRef.current = Date.now();
+      isTimerRunningRef.current = true;
+    }
+  }, []);
+
+  const commitCurrentPageDuration = useCallback(() => {
+    let totalSec = accumulatedPageSecRef.current;
+    if (isTimerRunningRef.current) {
+      totalSec += (Date.now() - intervalStartRef.current) / 1000;
+    }
+    accumulatedPageSecRef.current = 0;
+    intervalStartRef.current = Date.now();
+    return Math.min(Math.max(0, totalSec), 300); // capped at 300s (5m)
+  }, []);
 
   const [book, setBook] = useState(null);
   const [isPdf, setIsPdf] = useState(false);
@@ -862,72 +1430,75 @@ export default function ReaderScreen() {
       clearTimeout(flashTimerRef.current);
     }
 
-    // Delay start of the flash by 450ms after initiating page scroll
-    // so the target page is fully mounted and visible on screen
-    flashStartTimerRef.current = setTimeout(() => {
-      const flashJs = `
-        (function() {
-          var id = ${JSON.stringify(targetId)};
+    const flashJs = `
+      (function() {
+        var id = ${JSON.stringify(targetId)};
+        function tryFlash(attempts) {
           if (window.__flashHighlight) {
             window.__flashHighlight(id);
-          } else {
-            function findAndFlash(attempts) {
-              var target = document.querySelector('[data-highlight-id="' + id + '"]') ||
-                           document.querySelector('[data-ann-id="' + id + '"]') ||
-                           document.getElementById(id);
-              if (!target) {
-                var all = document.querySelectorAll('.highlight');
-                for (var i = 0; i < all.length; i++) {
-                  if (String(all[i].getAttribute('data-highlight-id')) === id ||
-                      String(all[i].getAttribute('data-ann-id')) === id) {
-                    target = all[i];
-                    break;
-                  }
-                }
-              }
-              if (target) {
-                target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                target.classList.add('temp-blue-flash');
-                setTimeout(function() {
-                  target.classList.remove('temp-blue-flash');
-                }, 3500);
-              } else if (attempts > 0) {
-                setTimeout(function() { findAndFlash(attempts - 1); }, 150);
-              }
-            }
-            findAndFlash(4);
+          } else if (attempts > 0) {
+            setTimeout(function() { tryFlash(attempts - 1); }, 100);
           }
-        })();
-        true;
-      `;
-      webViewRef.current?.injectJavaScript(flashJs);
+        }
+        tryFlash(15);
+      })();
+      true;
+    `;
+    webViewRef.current?.injectJavaScript(flashJs);
 
-      // Automatically stop animation and reset flashingHighlightId to null after 3500ms
-      flashTimerRef.current = setTimeout(() => {
-        setFlashingHighlightId(null);
-      }, 3500);
-    }, 450);
+    // Automatically stop animation and reset flashingHighlightId to null after 3500ms
+    flashTimerRef.current = setTimeout(() => {
+      setFlashingHighlightId(null);
+    }, 3500);
   }, []);
 
-  // Cleanup timers on unmount
+  // Cleanup timers, audio, and record final page reading duration on unmount
   useEffect(() => {
     return () => {
       if (flashStartTimerRef.current) clearTimeout(flashStartTimerRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (flashSettleTimerRef.current) clearTimeout(flashSettleTimerRef.current);
+
+      // Record final page reading time if >= 4s
+      const p = activePageNumberRef.current;
+      const duration = commitCurrentPageDuration();
+      const wordCount = pageWordCountsRef.current[p] || 0;
+      if (duration >= 4 && wordCount > 0 && id) {
+        try {
+          useReaderStore.getState().recordPageReadingTime(id, {
+            page: p,
+            wordCount,
+            secondsSpent: duration,
+          });
+        } catch (e) {}
+      }
+
+      try {
+        unloadPageTurnSound();
+      } catch (e) {
+        // Safe fallback
+      }
     };
-  }, []);
+  }, [id, commitCurrentPageDuration]);
 
   // ── Handle flashHighlightId from route params (e.g. from Library screen) ──
   useEffect(() => {
     const targetId = flashHighlightId || highlightId;
-    if (targetId && !loading && webViewSource) {
-      triggerHighlightFlash(String(targetId));
-      // Clear flashHighlightId from params so it does not re-trigger on normal re-renders
+    if (targetId) {
+      const safeId = String(targetId);
+      pendingFlashHighlightIdRef.current = safeId;
+      if (!loading && webViewSource) {
+        if (flashSettleTimerRef.current) clearTimeout(flashSettleTimerRef.current);
+        flashSettleTimerRef.current = setTimeout(() => {
+          if (pendingFlashHighlightIdRef.current) {
+            triggerHighlightFlash(pendingFlashHighlightIdRef.current);
+            pendingFlashHighlightIdRef.current = null;
+          }
+        }, 500);
+      }
       try {
         router.setParams({ flashHighlightId: undefined, highlightId: undefined });
-      } catch (e) {
-        // Safe fallback
-      }
+      } catch (e) {}
     }
   }, [flashHighlightId, highlightId, loading, webViewSource, triggerHighlightFlash]);
 
@@ -958,6 +1529,28 @@ export default function ReaderScreen() {
   // Settings & annotation panels
   const [settingsVisible, setSettingsVisible] = useState(false);
   const [annotListVisible, setAnnotListVisible] = useState(false);
+
+  const anyModalOpen = noteModalVisible || annotPopupVisible || settingsVisible || annotListVisible;
+
+  // Track active reading time: pause timer when app is in background or modals are visible
+  useEffect(() => {
+    const isAppActive = AppState.currentState === 'active';
+    if (!isAppActive || anyModalOpen) {
+      pausePageTimer();
+    } else {
+      resumePageTimer();
+    }
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active' || anyModalOpen) {
+        pausePageTimer();
+      } else {
+        resumePageTimer();
+      }
+    });
+
+    return () => sub.remove();
+  }, [anyModalOpen, pausePageTimer, resumePageTimer]);
 
   const themeObj = READER_THEMES[theme] || READER_THEMES.sepia;
 
@@ -1022,6 +1615,7 @@ export default function ReaderScreen() {
           title: storeBook.title,
           initialPage: lastPage,
           annotations: savedAnnotations,
+          bottomInset: insets.bottom,
         });
 
         if (mounted) {
@@ -1116,9 +1710,60 @@ export default function ReaderScreen() {
       return;
     }
 
+    if (msg.type === 'PAGE_RENDERED') {
+      if (pendingFlashHighlightIdRef.current) {
+        const idToFlash = pendingFlashHighlightIdRef.current;
+        if (flashSettleTimerRef.current) clearTimeout(flashSettleTimerRef.current);
+        flashSettleTimerRef.current = setTimeout(() => {
+          triggerHighlightFlash(idToFlash);
+          pendingFlashHighlightIdRef.current = null;
+        }, 400);
+      }
+      return;
+    }
+
+    if (msg.type === 'PAGE_TEXT_EXTRACTED') {
+      const p = msg.page || 1;
+      const count = msg.wordCount || 0;
+      pageWordCountsRef.current[p] = count;
+      return;
+    }
+
+    if (msg.type === 'PAGE_JUMP_PLAY_SOUND') {
+      if (soundEnabled) {
+        try { playPageTurnSound(); } catch (e) {}
+      }
+      return;
+    }
+
     if (msg.type === 'PDF_PAGE') {
+      const newPage = msg.page || 1;
+      const prevPage = activePageNumberRef.current;
+
+      // Track duration spent on specific page and update cumulative WPM when navigating away
+      if (prevPage && prevPage !== newPage) {
+        const duration = commitCurrentPageDuration();
+        const prevWordCount = pageWordCountsRef.current[prevPage] || 0;
+        if (duration >= 4 && prevWordCount > 0 && id) {
+          recordPageReadingTime(id, {
+            page: prevPage,
+            wordCount: prevWordCount,
+            secondsSpent: duration,
+          });
+        }
+        activePageNumberRef.current = newPage;
+      }
+
+      if (currentPageRef.current !== null && currentPageRef.current !== newPage && soundEnabled) {
+        try {
+          playPageTurnSound();
+        } catch (e) {
+          // Safe fallback
+        }
+      }
+      currentPageRef.current = newPage;
       setScrollProgress(msg.progress || 0);
-      if (book) updateProgress(book.id, (msg.page || 1) - 1, msg.totalPages || 1);
+      if (book) updateProgress(book.id, newPage - 1, msg.totalPages || 1);
       return;
     }
 
@@ -1154,7 +1799,7 @@ export default function ReaderScreen() {
       setAnnotPopupVisible(true);
       return;
     }
-  }, [id, annotations, book]);
+  }, [id, annotations, book, soundEnabled, triggerHighlightFlash, recordPageReadingTime, commitCurrentPageDuration]);
 
   // ── Native Floating Bar Actions ───────────────────────────────────────────
   const handleNativeHighlight = async () => {
@@ -1169,6 +1814,7 @@ export default function ReaderScreen() {
         coords: selectionData.coords,
       });
       setAnnotations((prev) => [ann, ...prev]);
+      recordHighlightCreated?.();
       webViewRef.current?.injectJavaScript(
         `if (window.__applyHighlight) { window.__applyHighlight(${JSON.stringify(ann)}); } window.getSelection().removeAllRanges(); true;`
       );
@@ -1201,6 +1847,10 @@ export default function ReaderScreen() {
         coords: selectionData?.coords,
       });
       setAnnotations((prev) => [ann, ...prev]);
+      recordHighlightCreated?.();
+      if (noteInput.trim()) {
+        recordNoteCreated?.();
+      }
       webViewRef.current?.injectJavaScript(
         `if (window.__applyHighlight) { window.__applyHighlight(${JSON.stringify(ann)}); } window.getSelection().removeAllRanges(); true;`
       );
@@ -1219,19 +1869,28 @@ export default function ReaderScreen() {
     const targetPage = ann.page !== undefined ? ann.page : (ann.chapterIndex || 1);
     const targetHighlightId = String(ann.id);
 
-    // 1. Scroll to target page in WebView
+    // 1. Play page turn sound if soundEnabled
+    if (soundEnabled) {
+      try {
+        playPageTurnSound();
+      } catch (e) {
+        // Safe fallback
+      }
+    }
+
+    // 2. Set pending flash ID in ref
+    pendingFlashHighlightIdRef.current = targetHighlightId;
+
+    // 3. Scroll to target page in WebView and trigger flash on settle
     if (isPdf) {
       webViewRef.current?.injectJavaScript(
-        `if (window.__jumpToPage) { window.__jumpToPage(${targetPage}); } true;`
+        `if (window.__jumpToPage) { window.__jumpToPage(${targetPage}, ${JSON.stringify(targetHighlightId)}); } true;`
       );
     } else {
       webViewRef.current?.injectJavaScript(
-        `if (window.__jumpToChapter) { window.__jumpToChapter(${targetPage}); } true;`
+        `if (window.__jumpToChapter) { window.__jumpToChapter(${targetPage}, ${JSON.stringify(targetHighlightId)}); } true;`
       );
     }
-
-    // 2. Directly trigger the blue highlight flash
-    triggerHighlightFlash(targetHighlightId);
   };
 
   // ── Update / Delete annotation ────────────────────────────────────────────
@@ -1242,6 +1901,9 @@ export default function ReaderScreen() {
       if (updated) {
         setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
         setActiveAnnotation(updated);
+        if (editNoteInput.trim()) {
+          recordNoteCreated?.();
+        }
       }
     } catch (err) {
       Alert.alert('Update Error', err.message);
@@ -1495,11 +2157,11 @@ export default function ReaderScreen() {
 
             <View style={styles.noteCardActions}>
               <TouchableOpacity
-                style={[styles.noteCancelBtn, { borderColor: themeObj.border }]}
+                style={styles.noteCancelBtn}
                 onPress={() => { setNoteModalVisible(false); setPendingText(''); setNoteInput(''); }}
                 activeOpacity={0.8}
               >
-                <Text style={[styles.noteCancelText, { color: themeObj.secondaryText }]}>Cancel</Text>
+                <Text style={styles.noteCancelText}>Cancel</Text>
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -1665,13 +2327,10 @@ export default function ReaderScreen() {
                           onPress={() => handleJumpToAnnotation(ann)}
                           style={styles.sheetHighlightContent}
                         >
-                          {/* Quote text in Newsreader Italic with 2dp amber rule on left */}
-                          <View style={styles.sheetQuoteWrap}>
-                            <View style={[styles.amberRule, { backgroundColor: colors.highlight || '#E8C766' }]} />
-                            <Text style={[styles.sheetQuoteText, { color: colors.ink }]}>
-                              “{ann.text}”
-                            </Text>
-                          </View>
+                          {/* Quote text */}
+                          <Text style={[styles.sheetQuoteText, { color: colors.ink, marginBottom: 6 }]}>
+                            “{ann.text}”
+                          </Text>
 
                           {/* User's note in regular DM Sans ink underneath */}
                           {!!ann.note && (
@@ -1890,13 +2549,16 @@ const styles = StyleSheet.create({
   },
   noteCancelBtn: {
     flex: 1,
-    paddingVertical: 14,
-    borderRadius: 14,
-    borderWidth: 1,
+    backgroundColor: '#DC2626',
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    borderRadius: 10,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   noteCancelText: {
-    fontWeight: '700',
+    color: '#FFFFFF',
+    fontWeight: '600',
     fontSize: 15,
   },
   noteSaveBtn: {

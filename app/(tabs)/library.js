@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   StyleSheet,
   View,
@@ -9,6 +9,7 @@ import {
   Alert,
   Image,
   Modal,
+  AppState,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -30,8 +31,28 @@ export default function LibraryScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors } = useAppTheme();
-  const { library, readingProgress, toggleFavorite, removeFromLibrary, addToLibrary } =
-    useReaderStore();
+  const {
+    library,
+    readingProgress,
+    toggleFavorite,
+    removeFromLibrary,
+    addToLibrary,
+    dailyTimeReadSeconds,
+    dailyMetrics,
+    totalWpmWordsRead,
+    totalWpmReadingSeconds,
+    checkAndResetDailyTime,
+  } = useReaderStore();
+
+  useEffect(() => {
+    checkAndResetDailyTime?.();
+    const subscription = AppState.addEventListener('change', (nextAppState) => {
+      if (nextAppState === 'active') {
+        checkAndResetDailyTime?.();
+      }
+    });
+    return () => subscription.remove();
+  }, [checkAndResetDailyTime]);
 
   const [activeTab, setActiveTab] = useState('all');
   const [importing, setImporting] = useState(false);
@@ -83,6 +104,24 @@ export default function LibraryScreen() {
     });
   };
 
+  // Group all highlights by book for dedicated Book Container Cards
+  const highlightsByBook = useMemo(() => {
+    const map = new Map();
+    allHighlights.forEach((item) => {
+      const bId = item.bookId || 'unknown';
+      if (!map.has(bId)) {
+        const foundBook = library.find((b) => b.id === bId);
+        map.set(bId, {
+          bookId: bId,
+          bookTitle: item.bookTitle || foundBook?.title || 'Document',
+          items: [],
+        });
+      }
+      map.get(bId).items.push(item);
+    });
+    return Array.from(map.values());
+  }, [allHighlights, library]);
+
   const filteredBooks = library.filter((book) => {
     const prog = readingProgress[book.id];
     if (activeTab === 'inProgress') {
@@ -96,42 +135,14 @@ export default function LibraryScreen() {
 
   const totalBooks = library.length;
 
-  // ── Real reading analytics ─────────────────────────────────────────────────
-  const { totalReadMinutes, avgWpm } = useMemo(() => {
-    const allProgress = Object.values(readingProgress);
-
-    // Total active reading time in minutes across all books
-    const totalMins = allProgress.reduce((acc, p) => acc + (p.totalReadMinutes || 0), 0);
-
-    // Calculate WPM: filter out outliers and sessions under 3 seconds
-    const WORDS_PER_PAGE = 250;
-    let wpmTotal = 0;
-    let wpmCount = 0;
-    allProgress.forEach((p) => {
-      if (p.wpm && p.wpm >= 40 && p.wpm <= 1000) {
-        wpmTotal += p.wpm;
-        wpmCount++;
-      } else {
-        const mins = p.totalReadMinutes || 0;
-        const pages = p.currentPage || 0;
-        // Require meaningful reading time (> 0.2 min)
-        if (mins > 0.2 && pages > 0) {
-          const w = Math.round((pages * WORDS_PER_PAGE) / mins);
-          if (w >= 40 && w <= 800) {
-            wpmTotal += w;
-            wpmCount++;
-          }
-        }
-      }
-    });
-
-    const avgWpmCalc = wpmCount > 0 ? Math.round(wpmTotal / wpmCount) : 0;
-
-    return {
-      totalReadMinutes: Math.round(totalMins),
-      avgWpm: avgWpmCalc,
-    };
-  }, [readingProgress]);
+  // ── Daily reading time (resets each calendar day) & Cumulative WPM ─────────
+  const todayDateStr = new Date().toLocaleDateString('en-CA');
+  const todaySeconds = dailyMetrics?.[todayDateStr]?.secondsRead ?? dailyTimeReadSeconds ?? 0;
+  const totalReadMinutes = Math.round(todaySeconds / 60);
+  const displayWpm =
+    totalWpmReadingSeconds > 0
+      ? Math.round(totalWpmWordsRead / (totalWpmReadingSeconds / 60))
+      : 0;
 
   // ── Import local EPUB / PDF / TXT ──────────────────────────────────────────
   const handleImport = async () => {
@@ -180,6 +191,8 @@ export default function LibraryScreen() {
     );
   };
 
+  const floatingBottom = Math.max(insets.bottom, 16) + 38;
+
   return (
     <View style={[styles.container, { backgroundColor: colors.background, paddingTop: insets.top }]}>
       {/* ── Top Header: Left-aligned serif title + Highlight pen & Settings icons at right ──── */}
@@ -194,6 +207,14 @@ export default function LibraryScreen() {
             hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
           >
             <Ionicons name="create-outline" size={22} color={colors.ink} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => router.push('/metrics')}
+            activeOpacity={0.6}
+            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          >
+            <Ionicons name="bar-chart-outline" size={21} color={colors.ink} />
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -228,7 +249,7 @@ export default function LibraryScreen() {
 
         <View style={styles.statColumn}>
           <Text style={[styles.statValue, { color: colors.ink }]} allowFontScaling={false}>
-            {avgWpm > 0 ? avgWpm : '—'}
+            {displayWpm > 0 ? displayWpm : '—'}
           </Text>
           <Text style={[styles.statLabel, { color: colors.secondary }]} allowFontScaling={false}>WPM</Text>
         </View>
@@ -265,7 +286,7 @@ export default function LibraryScreen() {
       {/* ── Book List: Unboxed rows on paper background, split by hairlines ─── */}
       <ScrollView
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: 120 }]}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: floatingBottom + 70 }]}
       >
         {filteredBooks.length === 0 ? (
           <View style={styles.emptyContainer}>
@@ -374,7 +395,7 @@ export default function LibraryScreen() {
 
       {/* ── Floating Action Button: Import document, bottom-center ─────────── */}
       <TouchableOpacity
-        style={[styles.fab, { backgroundColor: colors.accent }]}
+        style={[styles.fab, { backgroundColor: colors.accent, bottom: floatingBottom }]}
         onPress={handleImport}
         disabled={importing}
         activeOpacity={0.85}
@@ -388,7 +409,7 @@ export default function LibraryScreen() {
 
       {/* Import status toast if active */}
       {!!importStatus && (
-        <View style={[styles.importToast, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
+        <View style={[styles.importToast, { backgroundColor: colors.surface, borderColor: colors.hairline, bottom: floatingBottom + 68 }]}>
           <ActivityIndicator size="small" color={colors.accent} />
           <Text style={[styles.importToastText, { color: colors.ink }]}>{importStatus}</Text>
         </View>
@@ -446,48 +467,76 @@ export default function LibraryScreen() {
                 </Text>
               </View>
             ) : (
-              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 }}>
-                {allHighlights.map((item, index) => {
-                  const dateStr = formatQuietDate(item.createdAt);
-                  return (
-                    <View key={item.id}>
-                      <TouchableOpacity
-                        activeOpacity={0.7}
-                        onPress={() => handleSelectGlobalHighlight(item)}
-                        style={styles.sheetItemRow}
-                      >
-                        {/* Book Title & Page meta */}
-                        <View style={styles.sheetItemMeta}>
-                          <Text numberOfLines={1} style={[styles.sheetBookTitle, { color: colors.accent }]}>
-                            {item.bookTitle}
-                          </Text>
-                          <Text style={[styles.sheetPageMeta, { color: colors.secondary }]}>
-                            Page {item.page} · {dateStr}
-                          </Text>
-                        </View>
+              <ScrollView
+                style={styles.sheetScrollView}
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={{ padding: 16, paddingBottom: 32 }}
+              >
+                {highlightsByBook.map((group) => (
+                  <View
+                    key={group.bookId}
+                    style={[
+                      styles.bookHighlightContainer,
+                      {
+                        backgroundColor: colors.surface,
+                        borderColor: colors.hairline,
+                      },
+                    ]}
+                  >
+                    {/* Dedicated Book Container Header */}
+                    <View style={[styles.bookContainerHeader, { borderBottomColor: colors.hairline }]}>
+                      <View style={styles.bookTitleLeft}>
+                        <Ionicons name="book-outline" size={16} color={colors.accent} style={{ marginRight: 6 }} />
+                        <Text numberOfLines={1} style={[styles.bookContainerTitle, { color: colors.ink }]}>
+                          {group.bookTitle}
+                        </Text>
+                      </View>
+                      <View style={[styles.bookHighlightCountBadge, { backgroundColor: colors.activeTint }]}>
+                        <Text style={[styles.bookHighlightCountBadgeText, { color: colors.accent }]}>
+                          {group.items.length} {group.items.length === 1 ? 'highlight' : 'highlights'}
+                        </Text>
+                      </View>
+                    </View>
 
-                        {/* Quote wrap with left amber rule */}
-                        <View style={styles.sheetQuoteWrap}>
-                          <View style={[styles.sheetAmberRule, { backgroundColor: colors.highlight || '#E8C766' }]} />
-                          <Text style={[styles.sheetQuoteText, { color: colors.ink }]}>
+                    {/* All Highlights inside this Book Container */}
+                    {group.items.map((item, itemIdx) => {
+                      const isLast = itemIdx === group.items.length - 1;
+                      const dateStr = formatQuietDate(item.createdAt);
+                      return (
+                        <TouchableOpacity
+                          key={item.id}
+                          activeOpacity={0.7}
+                          onPress={() => handleSelectGlobalHighlight(item)}
+                          style={[
+                            styles.highlightItemBlock,
+                            !isLast && [styles.highlightItemDivider, { borderBottomColor: colors.hairline }],
+                          ]}
+                        >
+                          {/* Metadata Header: Page X • Date */}
+                          <View style={styles.highlightMetaRow}>
+                            <Text style={[styles.highlightMetaText, { color: colors.secondary }]}>
+                              Page {item.page} • {dateStr}
+                            </Text>
+                          </View>
+
+                          {/* Quoted Text (cleanly separated, NO vertical line) */}
+                          <Text style={[styles.highlightQuoteText, { color: colors.ink }]}>
                             “{item.text}”
                           </Text>
-                        </View>
 
-                        {/* User's Note */}
-                        {!!item.note && (
-                          <Text style={[styles.sheetNoteText, { color: colors.ink }]}>
-                            {item.note}
-                          </Text>
-                        )}
-                      </TouchableOpacity>
-
-                      {index < allHighlights.length - 1 && (
-                        <View style={[styles.sheetDivider, { backgroundColor: colors.hairline }]} />
-                      )}
-                    </View>
-                  );
-                })}
+                          {/* User Note (if present) */}
+                          {!!item.note && (
+                            <View style={[styles.highlightNoteWrap, { backgroundColor: colors.activeTint }]}>
+                              <Text style={[styles.highlightNoteText, { color: colors.ink }]}>
+                                {item.note}
+                              </Text>
+                            </View>
+                          )}
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                ))}
               </ScrollView>
             )}
           </View>
@@ -712,7 +761,10 @@ const styles = StyleSheet.create({
     borderTopRightRadius: SHAPES.sheetTopRadius,
     paddingHorizontal: SPACING.sideMargin,
     paddingTop: 12,
-    maxHeight: '82%',
+    height: '78%',
+    minHeight: '65%',
+    maxHeight: '85%',
+    width: '100%',
     ...SHADOWS.sheet,
   },
   sheetDragHandle: {
@@ -761,48 +813,71 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 20,
   },
-  sheetItemRow: {
-    paddingVertical: 14,
+  sheetScrollView: {
+    flex: 1,
+    width: '100%',
   },
-  sheetItemMeta: {
+  bookHighlightContainer: {
+    borderRadius: 14,
+    borderWidth: 1,
+    marginBottom: 16,
+    overflow: 'hidden',
+  },
+  bookContainerHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 6,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
   },
-  sheetBookTitle: {
-    fontFamily: FONTS.sansMedium,
-    fontSize: 13,
+  bookTitleLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
     flex: 1,
     marginRight: 10,
   },
-  sheetPageMeta: {
+  bookContainerTitle: {
+    fontFamily: FONTS.serifSemiBold,
+    fontSize: 16,
+  },
+  bookHighlightCountBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+  },
+  bookHighlightCountBadgeText: {
+    fontFamily: FONTS.sansMedium,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  highlightItemBlock: {
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+  },
+  highlightItemDivider: {
+    borderBottomWidth: 1,
+  },
+  highlightMetaRow: {
+    marginBottom: 6,
+  },
+  highlightMetaText: {
     fontFamily: FONTS.sansRegular,
     fontSize: 12,
   },
-  sheetQuoteWrap: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    marginBottom: 6,
-  },
-  sheetAmberRule: {
-    width: 2,
-    minHeight: '100%',
-    borderRadius: 1,
-    marginRight: 10,
-  },
-  sheetQuoteText: {
+  highlightQuoteText: {
     ...TYPOGRAPHY.quote,
-    flex: 1,
+    lineHeight: 22,
   },
-  sheetNoteText: {
-    ...TYPOGRAPHY.body,
-    fontSize: 14,
-    marginTop: 4,
-    marginLeft: 12,
+  highlightNoteWrap: {
+    marginTop: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
   },
-  sheetDivider: {
-    height: SPACING.hairline,
-    width: '100%',
+  highlightNoteText: {
+    fontFamily: FONTS.sansRegular,
+    fontSize: 13,
+    lineHeight: 18,
   },
 });

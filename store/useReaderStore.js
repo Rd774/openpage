@@ -5,6 +5,34 @@ const STORAGE_KEY = '@openpage_reader_store_v1';
 const LIBRARY_KEY = '@openpage_library';
 const ANALYTICS_KEY = '@openpage_analytics';
 
+function getLocalDateString(d = new Date()) {
+  return d.toLocaleDateString('en-CA'); // 'YYYY-MM-DD'
+}
+
+function getTimeOfDayBucket(date = new Date()) {
+  const hour = date.getHours();
+  if (hour >= 5 && hour < 12) return 'morning';
+  if (hour >= 12 && hour < 17) return 'afternoon';
+  if (hour >= 17 && hour < 21) return 'evening';
+  return 'night';
+}
+
+function createEmptyDailyMetric() {
+  return {
+    secondsRead: 0,
+    wordsRead: 0,
+    pagesRead: 0,
+    highlightsCount: 0,
+    notesCount: 0,
+    timeOfDaySeconds: {
+      morning: 0,
+      afternoon: 0,
+      evening: 0,
+      night: 0,
+    },
+  };
+}
+
 export const useReaderStore = create((set, get) => ({
   library: [],
   recentReads: [],
@@ -17,6 +45,17 @@ export const useReaderStore = create((set, get) => ({
   marginWidth: 20,
   soundEnabled: true,
   pageTurnAnimation: '3d-curl',
+
+  // Persistent daily metrics dictionary keyed by 'YYYY-MM-DD'
+  dailyMetrics: {},
+
+  // True Cumulative WPM tracking
+  totalWpmWordsRead: 0,
+  totalWpmReadingSeconds: 0,
+
+  // Daily Time Read tracking (resets each calendar day)
+  dailyTimeReadSeconds: 0,
+  lastReadDate: getLocalDateString(),
 
   isHydrated: false,
 
@@ -31,8 +70,28 @@ export const useReaderStore = create((set, get) => ({
 
       // 2. Hydrate reader settings and reading progress
       const storedJson = await AsyncStorage.getItem(STORAGE_KEY);
+      const today = getLocalDateString();
       if (storedJson) {
         const parsed = JSON.parse(storedJson);
+
+        // Daily reading time & persistent metrics hydration
+        const metricsMap = parsed.dailyMetrics || {};
+        const todayMetrics = metricsMap[today];
+        let dailySec = todayMetrics ? (todayMetrics.secondsRead || 0) : (parsed.dailyTimeReadSeconds || 0);
+        let lastDate = parsed.lastReadDate || today;
+        if (lastDate !== today) {
+          dailySec = todayMetrics?.secondsRead || 0;
+          lastDate = today;
+        }
+
+        // Clean accumulators (reset previously corrupted/inflated WPM accumulator e.g. 542 WPM)
+        let wpmWords = parsed.totalWpmWordsRead || 0;
+        let wpmSecs = parsed.totalWpmReadingSeconds || 0;
+        if (wpmSecs > 0 && (wpmWords / (wpmSecs / 60) > 500 || wpmWords / (wpmSecs / 60) < 50)) {
+          wpmWords = 0;
+          wpmSecs = 0;
+        }
+
         set({
           library: libraryList.length > 0 ? libraryList : (parsed.library || []),
           recentReads: parsed.recentReads || [],
@@ -44,11 +103,21 @@ export const useReaderStore = create((set, get) => ({
           marginWidth: parsed.marginWidth || 20,
           soundEnabled: parsed.soundEnabled ?? true,
           pageTurnAnimation: parsed.pageTurnAnimation || '3d-curl',
+          dailyMetrics: metricsMap,
+          totalWpmWordsRead: wpmWords,
+          totalWpmReadingSeconds: wpmSecs,
+          dailyTimeReadSeconds: dailySec,
+          lastReadDate: lastDate,
           isHydrated: true,
         });
       } else {
         set({
           library: libraryList,
+          dailyMetrics: {},
+          lastReadDate: today,
+          dailyTimeReadSeconds: 0,
+          totalWpmWordsRead: 0,
+          totalWpmReadingSeconds: 0,
           isHydrated: true,
         });
       }
@@ -72,25 +141,45 @@ export const useReaderStore = create((set, get) => ({
         marginWidth: state.marginWidth,
         soundEnabled: state.soundEnabled,
         pageTurnAnimation: state.pageTurnAnimation,
+        dailyMetrics: state.dailyMetrics,
+        totalWpmWordsRead: state.totalWpmWordsRead,
+        totalWpmReadingSeconds: state.totalWpmReadingSeconds,
+        dailyTimeReadSeconds: state.dailyTimeReadSeconds,
+        lastReadDate: state.lastReadDate,
       };
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
       await AsyncStorage.setItem(LIBRARY_KEY, JSON.stringify(state.library));
 
       // Persist real-time analytics to dedicated key (@openpage_analytics)
-      const allProg = Object.values(state.readingProgress);
-      const totalMinutes = allProg.reduce((acc, p) => acc + (p.totalReadMinutes || 0), 0);
-      const validWpms = allProg.map((p) => p.wpm).filter((w) => w && w > 0);
-      const avgWpm = validWpms.length > 0 ? Math.round(validWpms.reduce((a, b) => a + b, 0) / validWpms.length) : 0;
+      const dailyMinutes = Math.round((state.dailyTimeReadSeconds || 0) / 60);
+      const computedWpm = state.totalWpmReadingSeconds > 0
+        ? Math.round(state.totalWpmWordsRead / (state.totalWpmReadingSeconds / 60))
+        : 0;
 
       const analytics = {
         totalItems: state.library.length,
-        totalReadMinutes: Math.round(totalMinutes * 10) / 10,
-        wpm: avgWpm,
+        totalReadMinutes: dailyMinutes,
+        dailyTimeReadSeconds: state.dailyTimeReadSeconds,
+        lastReadDate: state.lastReadDate,
+        totalWpmWordsRead: state.totalWpmWordsRead,
+        totalWpmReadingSeconds: state.totalWpmReadingSeconds,
+        dailyMetrics: state.dailyMetrics,
+        wpm: computedWpm,
         lastUpdated: new Date().toISOString(),
       };
       AsyncStorage.setItem(ANALYTICS_KEY, JSON.stringify(analytics)).catch(() => {});
     } catch (e) {
       console.error('Failed to persist OpenPage store:', e);
+    }
+  },
+
+  checkAndResetDailyTime: () => {
+    const today = getLocalDateString();
+    const { lastReadDate, dailyMetrics } = get();
+    if (lastReadDate !== today) {
+      const todaySec = dailyMetrics?.[today]?.secondsRead || 0;
+      set({ dailyTimeReadSeconds: todaySec, lastReadDate: today });
+      get()._saveState();
     }
   },
 
@@ -159,26 +248,6 @@ export const useReaderStore = create((set, get) => ({
     const safePage = Math.min(Math.max(0, pageIndex), safeTotal - 1);
     const percent = Math.round(((safePage + 1) / safeTotal) * 100);
 
-    // Track cumulative reading minutes and dynamic Words Per Minute (WPM)
-    const now = Date.now();
-    const lastTs = existing._lastEventMs || now;
-    const deltaSec = Math.max(0, Math.min((now - lastTs) / 1000, 180)); // cap at 180s per turn
-    const prevMinutes = existing.totalReadMinutes || 0;
-    const addedMinutes = deltaSec >= 3 ? deltaSec / 60 : 0;
-    const newMinutes = prevMinutes + addedMinutes;
-
-    // Calculate dynamic reading speed (Words per Page / Time Delta)
-    const WORDS_PER_PAGE = 250;
-    const pageDelta = Math.abs(safePage - (existing.currentPage ?? safePage));
-    let calculatedWpm = existing.wpm || 0;
-    if (pageDelta > 0 && deltaSec >= 5 && deltaSec <= 300) {
-      const timeDeltaMinutes = deltaSec / 60;
-      const rawWpm = Math.round((pageDelta * WORDS_PER_PAGE) / timeDeltaMinutes);
-      if (rawWpm >= 50 && rawWpm <= 1200) {
-        calculatedWpm = existing.wpm ? Math.round(existing.wpm * 0.65 + rawWpm * 0.35) : rawWpm;
-      }
-    }
-
     const updatedProgress = {
       ...readingProgress,
       [bookId]: {
@@ -187,10 +256,7 @@ export const useReaderStore = create((set, get) => ({
         totalPages: safeTotal,
         progressPercent: percent,
         lastPage: safePage + 1,           // 1-based, for restore on open
-        totalReadMinutes: newMinutes,
-        wpm: calculatedWpm,
         lastReadTimestamp: new Date().toISOString(),
-        _lastEventMs: now,
       },
     };
 
@@ -200,6 +266,118 @@ export const useReaderStore = create((set, get) => ({
     set({
       readingProgress: updatedProgress,
       recentReads: updatedRecents,
+    });
+    get()._saveState();
+  },
+
+  /**
+   * True cumulative WPM & persistent daily metrics tracking system.
+   * - Ignores non-reading skims under 4 seconds (< 4s) to eliminate spike inflation.
+   * - Caps idle page visits at 5 minutes (300s).
+   * - Increments today's 'YYYY-MM-DD' dailyMetrics bucket with wordsRead, secondsRead, pagesRead, and timeOfDaySeconds.
+   * - Syncs dailyTimeReadSeconds to dailyMetrics[today].secondsRead.
+   */
+  recordPageReadingTime: (bookId, { page, wordCount, secondsSpent }) => {
+    if (!bookId || !wordCount || wordCount <= 0 || !secondsSpent) return;
+
+    // Filter out fast skims/browsing shorter than 4 seconds
+    if (secondsSpent < 4) return;
+
+    // Cap single page idle time at 5 minutes (300 seconds)
+    const validSeconds = Math.min(secondsSpent, 300);
+
+    const today = getLocalDateString();
+    const bucket = getTimeOfDayBucket();
+    const { dailyMetrics, totalWpmWordsRead, totalWpmReadingSeconds, readingProgress } = get();
+
+    // 1. Update dailyMetrics for today
+    const currentDay = dailyMetrics[today] || createEmptyDailyMetric();
+    const currentTimeOfDay = currentDay.timeOfDaySeconds || { morning: 0, afternoon: 0, evening: 0, night: 0 };
+    const updatedTimeOfDay = {
+      ...currentTimeOfDay,
+      [bucket]: (currentTimeOfDay[bucket] || 0) + validSeconds,
+    };
+
+    const updatedDay = {
+      ...currentDay,
+      secondsRead: Math.round((currentDay.secondsRead || 0) + validSeconds),
+      wordsRead: (currentDay.wordsRead || 0) + wordCount,
+      pagesRead: (currentDay.pagesRead || 0) + 1,
+      timeOfDaySeconds: updatedTimeOfDay,
+    };
+
+    const updatedDailyMetrics = {
+      ...dailyMetrics,
+      [today]: updatedDay,
+    };
+
+    // 2. Cumulative WPM calculation: words / total minutes
+    const newWpmWords = (totalWpmWordsRead || 0) + wordCount;
+    const newWpmSeconds = (totalWpmReadingSeconds || 0) + validSeconds;
+    const computedCumulativeWpm = newWpmSeconds > 0
+      ? Math.round(newWpmWords / (newWpmSeconds / 60))
+      : 0;
+
+    const existing = readingProgress[bookId] || {
+      highlights: [],
+      notes: [],
+      bookmarks: [],
+    };
+
+    const prevMinutes = existing.totalReadMinutes || 0;
+    const newMinutes = Math.round((prevMinutes + validSeconds / 60) * 10) / 10;
+
+    const updatedProgress = {
+      ...readingProgress,
+      [bookId]: {
+        ...existing,
+        wpm: computedCumulativeWpm,
+        totalReadMinutes: newMinutes,
+        lastReadTimestamp: new Date().toISOString(),
+      },
+    };
+
+    set({
+      dailyMetrics: updatedDailyMetrics,
+      dailyTimeReadSeconds: updatedDay.secondsRead,
+      lastReadDate: today,
+      totalWpmWordsRead: newWpmWords,
+      totalWpmReadingSeconds: newWpmSeconds,
+      readingProgress: updatedProgress,
+    });
+    get()._saveState();
+  },
+
+  recordHighlightCreated: () => {
+    const today = getLocalDateString();
+    const { dailyMetrics } = get();
+    const currentDay = dailyMetrics[today] || createEmptyDailyMetric();
+    const updatedDay = {
+      ...currentDay,
+      highlightsCount: (currentDay.highlightsCount || 0) + 1,
+    };
+    set({
+      dailyMetrics: {
+        ...dailyMetrics,
+        [today]: updatedDay,
+      },
+    });
+    get()._saveState();
+  },
+
+  recordNoteCreated: () => {
+    const today = getLocalDateString();
+    const { dailyMetrics } = get();
+    const currentDay = dailyMetrics[today] || createEmptyDailyMetric();
+    const updatedDay = {
+      ...currentDay,
+      notesCount: (currentDay.notesCount || 0) + 1,
+    };
+    set({
+      dailyMetrics: {
+        ...dailyMetrics,
+        [today]: updatedDay,
+      },
     });
     get()._saveState();
   },

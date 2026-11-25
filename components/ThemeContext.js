@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { useColorScheme } from 'react-native';
+import { useColorScheme, Appearance } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   LIGHT_COLORS as QUIET_LIGHT_COLORS,
@@ -53,8 +53,22 @@ const AppThemeContext = createContext({
 });
 
 export function AppThemeProvider({ children }) {
-  const systemScheme = useColorScheme(); // 'light' | 'dark' | null
+  const nativeScheme = useColorScheme();
+  const [systemScheme, setSystemScheme] = useState(nativeScheme || Appearance.getColorScheme() || 'light');
   const [themeMode, setThemeModeState] = useState('system');
+
+  useEffect(() => {
+    if (nativeScheme) {
+      setSystemScheme(nativeScheme);
+    }
+  }, [nativeScheme]);
+
+  useEffect(() => {
+    const subscription = Appearance.addChangeListener(({ colorScheme }) => {
+      setSystemScheme(colorScheme || 'light');
+    });
+    return () => subscription?.remove?.();
+  }, []);
 
   useEffect(() => {
     AsyncStorage.getItem(THEME_MODE_KEY)
