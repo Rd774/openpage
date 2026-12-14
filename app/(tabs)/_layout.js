@@ -1,30 +1,37 @@
 import React from 'react';
+import { View } from 'react-native';
 import { Tabs } from 'expo-router';
+import FloatingTabBar from '../../components/FloatingTabBar';
 import { useAppTheme } from '../../components/ThemeContext';
 
 export default function TabsLayout() {
   const { colors } = useAppTheme();
 
   return (
-    <Tabs
-      initialRouteName="library"
-      // No custom tabBar — the floating bottom tab bar has been removed.
-      // Navigation to Settings is handled via the gear icon in each screen's header.
-      screenOptions={{
-        headerShown: false,
-        tabBarStyle: { display: 'none' },
-        sceneStyle: { backgroundColor: colors.screenBg },
-      }}
-    >
-      <Tabs.Screen
-        name="index"
-        options={{
-          href: null,
-          title: 'Discover',
+    <View style={{ flex: 1, backgroundColor: colors.background }}>
+      <Tabs
+        initialRouteName="library"
+        detachInactiveScreens={false}
+        tabBar={(props) => <FloatingTabBar {...props} />}
+        screenOptions={{
+          headerShown: false,
+          lazy: false,
+          animation: 'shift',
+          sceneStyle: { backgroundColor: colors.background },
         }}
-      />
-      <Tabs.Screen name="library" options={{ title: 'My Library' }} />
-      <Tabs.Screen name="settings" options={{ title: 'Settings' }} />
-    </Tabs>
+      >
+        <Tabs.Screen
+          name="index"
+          options={{
+            href: null,
+            title: 'Discover',
+          }}
+        />
+        <Tabs.Screen name="library" options={{ title: 'Library' }} />
+        <Tabs.Screen name="highlights" options={{ title: 'Highlights' }} />
+        <Tabs.Screen name="metrics" options={{ title: 'Metrics' }} />
+        <Tabs.Screen name="settings" options={{ title: 'Settings' }} />
+      </Tabs>
+    </View>
   );
 }

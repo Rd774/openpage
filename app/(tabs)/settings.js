@@ -79,7 +79,7 @@ export default function SettingsScreen() {
         showsVerticalScrollIndicator={false}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: SPACING.bottomScrollClearance },
+          { paddingBottom: Math.max(insets.bottom, 16) + 120 },
         ]}
       >
         {/* ── Section 1: APPEARANCE (Segmented Control) ────────────────────── */}
@@ -101,11 +101,19 @@ export default function SettingsScreen() {
                 activeOpacity={0.8}
               >
                 <Text
+                  numberOfLines={1}
+                  ellipsizeMode="clip"
+                  allowFontScaling={false}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.85}
                   style={[
                     styles.segmentText,
                     {
                       color: isSelected ? colors.ink : colors.secondary,
                       fontFamily: isSelected ? FONTS.sansMedium : FONTS.sansRegular,
+                      includeFontPadding: false,
+                      flexShrink: 0,
+                      letterSpacing: 0,
                     },
                   ]}
                 >

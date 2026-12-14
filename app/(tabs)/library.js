@@ -1,14 +1,13 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   StyleSheet,
   View,
   Text,
   ScrollView,
   TouchableOpacity,
-  ActivityIndicator,
+  Pressable,
   Alert,
   Image,
-  Modal,
   AppState,
 } from 'react-native';
 import { useRouter } from 'expo-router';
@@ -16,14 +15,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useReaderStore } from '../../store/useReaderStore';
 import { useAppTheme } from '../../components/ThemeContext';
-import { pickAndImportBook, formatFileSize } from '../../services/fileImporter';
+import { formatFileSize } from '../../services/fileImporter';
 import { removeBookFromLocalLibrary } from '../../services/libraryStorage';
-import { getAllAnnotations } from '../../services/annotationStorage';
-import { SHAPES, SHADOWS, SPACING, TYPOGRAPHY, FONTS, formatQuietDate } from '../../constants/theme';
+import { SHAPES, SHADOWS, SPACING, TYPOGRAPHY, FONTS } from '../../constants/theme';
 
 const LIBRARY_TABS = [
   { id: 'all', label: 'All' },
-  { id: 'inProgress', label: 'In progress' },
+  { id: 'inProgress', label: 'In Progress' },
   { id: 'favorites', label: 'Favourites' },
 ];
 
@@ -36,7 +34,6 @@ export default function LibraryScreen() {
     readingProgress,
     toggleFavorite,
     removeFromLibrary,
-    addToLibrary,
     dailyTimeReadSeconds,
     dailyMetrics,
     totalWpmWordsRead,
@@ -55,72 +52,6 @@ export default function LibraryScreen() {
   }, [checkAndResetDailyTime]);
 
   const [activeTab, setActiveTab] = useState('all');
-  const [importing, setImporting] = useState(false);
-  const [importStatus, setImportStatus] = useState('');
-
-  // ── Global Highlights Modal State ──────────────────────────────────────────
-  const [globalHighlightsVisible, setGlobalHighlightsVisible] = useState(false);
-  const [allHighlights, setAllHighlights] = useState([]);
-  const [loadingHighlights, setLoadingHighlights] = useState(false);
-
-  const handleOpenGlobalHighlights = async () => {
-    setLoadingHighlights(true);
-    setGlobalHighlightsVisible(true);
-    try {
-      const all = await getAllAnnotations();
-      const list = [];
-      Object.entries(all || {}).forEach(([bookId, annList]) => {
-        const foundBook = library.find((b) => b.id === bookId);
-        if (Array.isArray(annList)) {
-          annList.forEach((ann) => {
-            list.push({
-              ...ann,
-              bookId,
-              bookTitle: foundBook?.title || 'Document',
-              page: ann.page || ann.chapterIndex || 1,
-            });
-          });
-        }
-      });
-      // Sort newest first
-      list.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-      setAllHighlights(list);
-    } catch (err) {
-      console.warn('Error fetching all annotations:', err);
-    } finally {
-      setLoadingHighlights(false);
-    }
-  };
-
-  const handleSelectGlobalHighlight = (item) => {
-    setGlobalHighlightsVisible(false);
-    const targetPage = item.page || item.chapterIndex || 1;
-    router.push({
-      pathname: `/reader/${item.bookId}`,
-      params: {
-        page: String(targetPage),
-        flashHighlightId: String(item.id),
-      },
-    });
-  };
-
-  // Group all highlights by book for dedicated Book Container Cards
-  const highlightsByBook = useMemo(() => {
-    const map = new Map();
-    allHighlights.forEach((item) => {
-      const bId = item.bookId || 'unknown';
-      if (!map.has(bId)) {
-        const foundBook = library.find((b) => b.id === bId);
-        map.set(bId, {
-          bookId: bId,
-          bookTitle: item.bookTitle || foundBook?.title || 'Document',
-          items: [],
-        });
-      }
-      map.get(bId).items.push(item);
-    });
-    return Array.from(map.values());
-  }, [allHighlights, library]);
 
   const filteredBooks = library.filter((book) => {
     const prog = readingProgress[book.id];
@@ -144,34 +75,6 @@ export default function LibraryScreen() {
       ? Math.round(totalWpmWordsRead / (totalWpmReadingSeconds / 60))
       : 0;
 
-  // ── Import local EPUB / PDF / TXT ──────────────────────────────────────────
-  const handleImport = async () => {
-    if (importing) return;
-    setImporting(true);
-    setImportStatus('Opening document picker...');
-
-    try {
-      const book = await pickAndImportBook((status) => setImportStatus(status));
-
-      if (book) {
-        addToLibrary(book);
-        Alert.alert(
-          'Document Imported',
-          `"${book.title}" has been saved to your local library.`,
-          [
-            { text: 'Later', style: 'cancel' },
-            { text: 'Read Now', onPress: () => router.push(`/reader/${book.id}`) },
-          ]
-        );
-      }
-    } catch (err) {
-      Alert.alert('Import Failed', err.message || 'Could not import the selected file.');
-    } finally {
-      setImporting(false);
-      setImportStatus('');
-    }
-  };
-
   // Delete triggered on long-press
   const handleDeleteBook = (book) => {
     Alert.alert(
@@ -191,102 +94,191 @@ export default function LibraryScreen() {
     );
   };
 
-  const floatingBottom = Math.max(insets.bottom, 16) + 38;
+  const scrollBottomClearance = Math.max(insets.bottom, 16) + 120;
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background, paddingTop: insets.top }]}>
-      {/* ── Top Header: Left-aligned serif title + Highlight pen & Settings icons at right ──── */}
+      {/* ── Top Header: Clean left-aligned serif title (navigation lives in bottom tab bar) ── */}
       <View style={styles.header}>
         <Text style={[styles.screenTitle, { color: colors.ink }]} numberOfLines={1}>
           Library
         </Text>
-        <View style={styles.headerActions}>
-          <TouchableOpacity
-            onPress={handleOpenGlobalHighlights}
-            activeOpacity={0.6}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <Ionicons name="create-outline" size={22} color={colors.ink} />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => router.push('/metrics')}
-            activeOpacity={0.6}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <Ionicons name="bar-chart-outline" size={21} color={colors.ink} />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => router.push('/(tabs)/settings')}
-            activeOpacity={0.6}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <Ionicons name="settings-outline" size={22} color={colors.ink} />
-          </TouchableOpacity>
-        </View>
       </View>
 
       {/* ── Metrics Bar: Borderless 3-column strip separated by hairlines ────── */}
       <View style={[styles.statsStrip, { borderBottomColor: colors.hairline }]}>
         <View style={styles.statColumn}>
-          <Text style={[styles.statValue, { color: colors.ink }]} allowFontScaling={false}>{totalBooks}</Text>
-          <Text style={[styles.statLabel, { color: colors.secondary }]} allowFontScaling={false}>BOOKS</Text>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="clip"
+            allowFontScaling={false}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.statValue,
+              {
+                color: colors.ink,
+                includeFontPadding: false,
+                flexShrink: 0,
+                letterSpacing: 0,
+              },
+            ]}
+          >
+            {totalBooks}
+          </Text>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="clip"
+            allowFontScaling={false}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.statLabel,
+              {
+                color: colors.secondary,
+                includeFontPadding: false,
+                flexShrink: 0,
+                letterSpacing: 0,
+              },
+            ]}
+          >
+            BOOKS
+          </Text>
         </View>
 
         <View style={[styles.statDivider, { backgroundColor: colors.hairline }]} />
 
         <View style={styles.statColumn}>
-          <Text style={[styles.statValue, { color: colors.ink }]} allowFontScaling={false}>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="clip"
+            allowFontScaling={false}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.statValue,
+              {
+                color: colors.ink,
+                includeFontPadding: false,
+                flexShrink: 0,
+                letterSpacing: 0,
+              },
+            ]}
+          >
             {totalReadMinutes < 60
               ? `${totalReadMinutes}m`
               : `${Math.floor(totalReadMinutes / 60)}h ${totalReadMinutes % 60}m`}
           </Text>
-          <Text style={[styles.statLabel, { color: colors.secondary }]} allowFontScaling={false}>TIME READ</Text>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="clip"
+            allowFontScaling={false}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.statLabel,
+              {
+                color: colors.secondary,
+                includeFontPadding: false,
+                flexShrink: 0,
+                letterSpacing: 0,
+              },
+            ]}
+          >
+            TIME READ
+          </Text>
         </View>
 
         <View style={[styles.statDivider, { backgroundColor: colors.hairline }]} />
 
         <View style={styles.statColumn}>
-          <Text style={[styles.statValue, { color: colors.ink }]} allowFontScaling={false}>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="clip"
+            allowFontScaling={false}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.statValue,
+              {
+                color: colors.ink,
+                includeFontPadding: false,
+                flexShrink: 0,
+                letterSpacing: 0,
+              },
+            ]}
+          >
             {displayWpm > 0 ? displayWpm : '—'}
           </Text>
-          <Text style={[styles.statLabel, { color: colors.secondary }]} allowFontScaling={false}>WPM</Text>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="clip"
+            allowFontScaling={false}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.statLabel,
+              {
+                color: colors.secondary,
+                includeFontPadding: false,
+                flexShrink: 0,
+                letterSpacing: 0,
+              },
+            ]}
+          >
+            WPM
+          </Text>
         </View>
       </View>
 
       {/* ── Filters: Text tabs with a 20dp accent underline ─────────────────── */}
-      <View style={styles.filterRow}>
-        {LIBRARY_TABS.map((tab) => {
-          const isSelected = activeTab === tab.id;
-          return (
-            <TouchableOpacity
-              key={tab.id}
-              style={styles.filterTab}
-              onPress={() => setActiveTab(tab.id)}
-              activeOpacity={0.7}
-            >
-              <Text
-                allowFontScaling={false}
-                style={[
-                  styles.filterText,
-                  { color: isSelected ? colors.ink : colors.secondary },
+      <View style={styles.filterSection}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.filterScroll}
+          contentContainerStyle={styles.filterRow}
+        >
+          {LIBRARY_TABS.map((tab) => {
+            const isSelected = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                style={({ pressed }) => [
+                  styles.filterTab,
+                  pressed && { opacity: 0.7 },
                 ]}
+                onPress={() => setActiveTab(tab.id)}
               >
-                {tab.label}
-              </Text>
-              {isSelected && (
-                <View style={[styles.activeUnderline, { backgroundColor: colors.accent }]} />
-              )}
-            </TouchableOpacity>
-          );
-        })}
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="clip"
+                  allowFontScaling={false}
+                  style={[
+                    styles.filterText,
+                    {
+                      color: isSelected ? colors.ink : colors.secondary,
+                      includeFontPadding: false,
+                      flexShrink: 0,
+                      letterSpacing: 0,
+                    },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+                {isSelected && (
+                  <View style={[styles.activeUnderline, { backgroundColor: colors.accent }]} />
+                )}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
       </View>
 
       {/* ── Book List: Unboxed rows on paper background, split by hairlines ─── */}
       <ScrollView
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: floatingBottom + 70 }]}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: scrollBottomClearance }]}
       >
         {filteredBooks.length === 0 ? (
           <View style={styles.emptyContainer}>
@@ -392,156 +384,6 @@ export default function LibraryScreen() {
           })
         )}
       </ScrollView>
-
-      {/* ── Floating Action Button: Import document, bottom-center ─────────── */}
-      <TouchableOpacity
-        style={[styles.fab, { backgroundColor: colors.accent, bottom: floatingBottom }]}
-        onPress={handleImport}
-        disabled={importing}
-        activeOpacity={0.85}
-      >
-        {importing ? (
-          <ActivityIndicator size="small" color="#FFFFFF" />
-        ) : (
-          <Ionicons name="add" size={28} color="#FFFFFF" />
-        )}
-      </TouchableOpacity>
-
-      {/* Import status toast if active */}
-      {!!importStatus && (
-        <View style={[styles.importToast, { backgroundColor: colors.surface, borderColor: colors.hairline, bottom: floatingBottom + 68 }]}>
-          <ActivityIndicator size="small" color={colors.accent} />
-          <Text style={[styles.importToastText, { color: colors.ink }]}>{importStatus}</Text>
-        </View>
-      )}
-
-      {/* ══ GLOBAL HIGHLIGHTS SHEET ═══════════════════════════════════════ */}
-      <Modal
-        visible={globalHighlightsVisible}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setGlobalHighlightsVisible(false)}
-      >
-        <View style={styles.sheetOverlay}>
-          <View
-            style={[
-              styles.sheetPanel,
-              {
-                backgroundColor: colors.surface,
-                paddingBottom: insets.bottom + 20,
-              },
-            ]}
-          >
-            {/* Drag Handle */}
-            <View style={[styles.sheetDragHandle, { backgroundColor: colors.hairline }]} />
-
-            {/* Header: Title, count, and close icon */}
-            <View style={styles.sheetHeader}>
-              <View style={styles.sheetTitleRow}>
-                <Ionicons name="create-outline" size={20} color={colors.accent} style={{ marginRight: 8 }} />
-                <Text style={[styles.sheetTitle, { color: colors.ink }]}>All Highlights</Text>
-                {allHighlights.length > 0 && (
-                  <Text style={[styles.sheetCount, { color: colors.secondary }]}>
-                    {allHighlights.length}
-                  </Text>
-                )}
-              </View>
-              <TouchableOpacity
-                onPress={() => setGlobalHighlightsVisible(false)}
-                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                activeOpacity={0.6}
-              >
-                <Ionicons name="close" size={22} color={colors.secondary} />
-              </TouchableOpacity>
-            </View>
-
-            {loadingHighlights ? (
-              <View style={styles.sheetLoading}>
-                <ActivityIndicator size="small" color={colors.accent} />
-              </View>
-            ) : allHighlights.length === 0 ? (
-              <View style={styles.sheetEmpty}>
-                <Text style={[styles.sheetEmptyTitle, { color: colors.ink }]}>No highlights yet</Text>
-                <Text style={[styles.sheetEmptyText, { color: colors.secondary }]}>
-                  Highlights and notes you save while reading will appear here across all your documents.
-                </Text>
-              </View>
-            ) : (
-              <ScrollView
-                style={styles.sheetScrollView}
-                showsVerticalScrollIndicator={false}
-                contentContainerStyle={{ padding: 16, paddingBottom: 32 }}
-              >
-                {highlightsByBook.map((group) => (
-                  <View
-                    key={group.bookId}
-                    style={[
-                      styles.bookHighlightContainer,
-                      {
-                        backgroundColor: colors.surface,
-                        borderColor: colors.hairline,
-                      },
-                    ]}
-                  >
-                    {/* Dedicated Book Container Header */}
-                    <View style={[styles.bookContainerHeader, { borderBottomColor: colors.hairline }]}>
-                      <View style={styles.bookTitleLeft}>
-                        <Ionicons name="book-outline" size={16} color={colors.accent} style={{ marginRight: 6 }} />
-                        <Text numberOfLines={1} style={[styles.bookContainerTitle, { color: colors.ink }]}>
-                          {group.bookTitle}
-                        </Text>
-                      </View>
-                      <View style={[styles.bookHighlightCountBadge, { backgroundColor: colors.activeTint }]}>
-                        <Text style={[styles.bookHighlightCountBadgeText, { color: colors.accent }]}>
-                          {group.items.length} {group.items.length === 1 ? 'highlight' : 'highlights'}
-                        </Text>
-                      </View>
-                    </View>
-
-                    {/* All Highlights inside this Book Container */}
-                    {group.items.map((item, itemIdx) => {
-                      const isLast = itemIdx === group.items.length - 1;
-                      const dateStr = formatQuietDate(item.createdAt);
-                      return (
-                        <TouchableOpacity
-                          key={item.id}
-                          activeOpacity={0.7}
-                          onPress={() => handleSelectGlobalHighlight(item)}
-                          style={[
-                            styles.highlightItemBlock,
-                            !isLast && [styles.highlightItemDivider, { borderBottomColor: colors.hairline }],
-                          ]}
-                        >
-                          {/* Metadata Header: Page X • Date */}
-                          <View style={styles.highlightMetaRow}>
-                            <Text style={[styles.highlightMetaText, { color: colors.secondary }]}>
-                              Page {item.page} • {dateStr}
-                            </Text>
-                          </View>
-
-                          {/* Quoted Text (cleanly separated, NO vertical line) */}
-                          <Text style={[styles.highlightQuoteText, { color: colors.ink }]}>
-                            “{item.text}”
-                          </Text>
-
-                          {/* User Note (if present) */}
-                          {!!item.note && (
-                            <View style={[styles.highlightNoteWrap, { backgroundColor: colors.activeTint }]}>
-                              <Text style={[styles.highlightNoteText, { color: colors.ink }]}>
-                                {item.note}
-                              </Text>
-                            </View>
-                          )}
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-                ))}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }
@@ -558,15 +400,9 @@ const styles = StyleSheet.create({
     paddingTop: 16,
     paddingBottom: 16,
   },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
   screenTitle: {
     ...TYPOGRAPHY.screenTitle,
     flex: 1,
-    paddingRight: 12,
   },
   statsStrip: {
     flexDirection: 'row',
@@ -574,47 +410,68 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-around',
     paddingVertical: 12,
+    paddingHorizontal: 0,
     borderBottomWidth: SPACING.hairline,
   },
   statColumn: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 2,
+    paddingHorizontal: 0,
   },
   statValue: {
     ...TYPOGRAPHY.statNumber,
+    width: '100%',
     textAlign: 'center',
+    includeFontPadding: false,
+    flexShrink: 0,
+    letterSpacing: 0,
   },
   statLabel: {
     fontFamily: FONTS.sansMedium,
     fontSize: 10,
     fontWeight: '500',
-    letterSpacing: 0.6,
+    letterSpacing: 0,
     textTransform: 'uppercase',
     marginTop: 4,
+    width: '100%',
     textAlign: 'center',
+    includeFontPadding: false,
+    flexShrink: 0,
   },
   statDivider: {
     width: 1,
     height: 32,
     flexShrink: 0,
   },
+  filterSection: {
+    flexShrink: 0,
+    paddingTop: 16,
+    paddingBottom: 12,
+  },
+  filterScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
   filterRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: SPACING.sideMargin,
-    paddingTop: 16,
-    paddingBottom: 12,
-    gap: 24,
+    gap: 22,
+    paddingLeft: SPACING.sideMargin,
+    paddingRight: 16,
   },
   filterTab: {
+    flexShrink: 0,
     alignItems: 'center',
+    paddingHorizontal: 2,
     paddingBottom: 4,
   },
   filterText: {
     fontFamily: FONTS.sansRegular,
     fontSize: 15,
+    includeFontPadding: false,
+    flexShrink: 0,
+    letterSpacing: 0,
   },
   activeUnderline: {
     width: 20,
@@ -720,164 +577,5 @@ const styles = StyleSheet.create({
   rowDivider: {
     height: SPACING.hairline,
     width: '100%',
-  },
-  // Floating Action Button — bottom-center import trigger
-  fab: {
-    position: 'absolute',
-    bottom: 28,
-    left: '50%',
-    transform: [{ translateX: -28 }],
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...SHADOWS.tabBar,
-  },
-  importToast: {
-    position: 'absolute',
-    bottom: 100,
-    alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: SHAPES.buttonRadius,
-    borderWidth: 1,
-  },
-  importToastText: {
-    fontFamily: FONTS.sansMedium,
-    fontSize: 13,
-  },
-  // Global Highlights Sheet
-  sheetOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
-    justifyContent: 'flex-end',
-  },
-  sheetPanel: {
-    borderTopLeftRadius: SHAPES.sheetTopRadius,
-    borderTopRightRadius: SHAPES.sheetTopRadius,
-    paddingHorizontal: SPACING.sideMargin,
-    paddingTop: 12,
-    height: '78%',
-    minHeight: '65%',
-    maxHeight: '85%',
-    width: '100%',
-    ...SHADOWS.sheet,
-  },
-  sheetDragHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    alignSelf: 'center',
-    marginBottom: 14,
-  },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingBottom: 16,
-  },
-  sheetTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  sheetTitle: {
-    ...TYPOGRAPHY.sheetTitle,
-    marginRight: 8,
-  },
-  sheetCount: {
-    fontFamily: FONTS.sansRegular,
-    fontSize: 16,
-  },
-  sheetLoading: {
-    paddingVertical: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sheetEmpty: {
-    paddingVertical: 48,
-    alignItems: 'center',
-    paddingHorizontal: 24,
-  },
-  sheetEmptyTitle: {
-    fontFamily: FONTS.serifSemiBold,
-    fontSize: 17,
-    marginBottom: 6,
-  },
-  sheetEmptyText: {
-    fontFamily: FONTS.sansRegular,
-    fontSize: 14,
-    textAlign: 'center',
-    lineHeight: 20,
-  },
-  sheetScrollView: {
-    flex: 1,
-    width: '100%',
-  },
-  bookHighlightContainer: {
-    borderRadius: 14,
-    borderWidth: 1,
-    marginBottom: 16,
-    overflow: 'hidden',
-  },
-  bookContainerHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-  },
-  bookTitleLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flex: 1,
-    marginRight: 10,
-  },
-  bookContainerTitle: {
-    fontFamily: FONTS.serifSemiBold,
-    fontSize: 16,
-  },
-  bookHighlightCountBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  bookHighlightCountBadgeText: {
-    fontFamily: FONTS.sansMedium,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  highlightItemBlock: {
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-  },
-  highlightItemDivider: {
-    borderBottomWidth: 1,
-  },
-  highlightMetaRow: {
-    marginBottom: 6,
-  },
-  highlightMetaText: {
-    fontFamily: FONTS.sansRegular,
-    fontSize: 12,
-  },
-  highlightQuoteText: {
-    ...TYPOGRAPHY.quote,
-    lineHeight: 22,
-  },
-  highlightNoteWrap: {
-    marginTop: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 8,
-  },
-  highlightNoteText: {
-    fontFamily: FONTS.sansRegular,
-    fontSize: 13,
-    lineHeight: 18,
   },
 });

@@ -57,6 +57,9 @@ export const useReaderStore = create((set, get) => ({
   dailyTimeReadSeconds: 0,
   lastReadDate: getLocalDateString(),
 
+  // Revision counter bumped whenever annotations or Quick Notes change
+  annotationsVersion: 0,
+
   isHydrated: false,
 
   hydrate: async () => {
@@ -350,7 +353,7 @@ export const useReaderStore = create((set, get) => ({
 
   recordHighlightCreated: () => {
     const today = getLocalDateString();
-    const { dailyMetrics } = get();
+    const { dailyMetrics, annotationsVersion } = get();
     const currentDay = dailyMetrics[today] || createEmptyDailyMetric();
     const updatedDay = {
       ...currentDay,
@@ -361,13 +364,14 @@ export const useReaderStore = create((set, get) => ({
         ...dailyMetrics,
         [today]: updatedDay,
       },
+      annotationsVersion: (annotationsVersion || 0) + 1,
     });
     get()._saveState();
   },
 
   recordNoteCreated: () => {
     const today = getLocalDateString();
-    const { dailyMetrics } = get();
+    const { dailyMetrics, annotationsVersion } = get();
     const currentDay = dailyMetrics[today] || createEmptyDailyMetric();
     const updatedDay = {
       ...currentDay,
@@ -378,8 +382,13 @@ export const useReaderStore = create((set, get) => ({
         ...dailyMetrics,
         [today]: updatedDay,
       },
+      annotationsVersion: (annotationsVersion || 0) + 1,
     });
     get()._saveState();
+  },
+
+  bumpAnnotationsVersion: () => {
+    set((state) => ({ annotationsVersion: (state.annotationsVersion || 0) + 1 }));
   },
 
   addBookmark: (bookId, pageIndex, title = '') => {

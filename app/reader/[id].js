@@ -1357,6 +1357,7 @@ export default function ReaderScreen() {
     recordPageReadingTime,
     recordHighlightCreated,
     recordNoteCreated,
+    bumpAnnotationsVersion,
   } = useReaderStore();
 
   const webViewRef = useRef(null);
@@ -1609,6 +1610,8 @@ export default function ReaderScreen() {
           ? savedProgress.currentPage + 1   // currentPage is 0-based in store
           : storeBook.lastPage || 1);
 
+        activePageNumberRef.current = lastPage;
+
         const pdfHtml = buildPdfViewerHtml({
           fileUri,
           themeObj: READER_THEMES[theme] || READER_THEMES.sepia,
@@ -1812,6 +1815,7 @@ export default function ReaderScreen() {
         chapterIndex: selectionData.pageNumber || 0,
         page: selectionData.pageNumber || 1,
         coords: selectionData.coords,
+        bookTitle: book?.title || '',
       });
       setAnnotations((prev) => [ann, ...prev]);
       recordHighlightCreated?.();
@@ -1845,6 +1849,7 @@ export default function ReaderScreen() {
         chapterIndex: pendingPageNumber || 0,
         page: pendingPageNumber || 1,
         coords: selectionData?.coords,
+        bookTitle: book?.title || '',
       });
       setAnnotations((prev) => [ann, ...prev]);
       recordHighlightCreated?.();
@@ -1925,6 +1930,7 @@ export default function ReaderScreen() {
           onPress: async () => {
             await deleteAnnotation(id, activeAnnotation.id);
             setAnnotations((prev) => prev.filter((a) => a.id !== activeAnnotation.id));
+            bumpAnnotationsVersion?.();
             setAnnotPopupVisible(false);
             setActiveAnnotation(null);
           },
@@ -1953,6 +1959,7 @@ export default function ReaderScreen() {
           onPress: async () => {
             await deleteAnnotation(id, ann.id);
             setAnnotations((prev) => prev.filter((a) => a.id !== ann.id));
+            bumpAnnotationsVersion?.();
           },
         },
       ]

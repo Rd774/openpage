@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   StyleSheet,
   View,
@@ -7,13 +7,13 @@ import {
   TouchableOpacity,
   StatusBar,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 
-import { useAppTheme } from '../components/ThemeContext';
-import { useReaderStore } from '../store/useReaderStore';
-import { getAllAnnotations } from '../services/annotationStorage';
+import { useAppTheme } from '../../components/ThemeContext';
+import { useReaderStore } from '../../store/useReaderStore';
+import { getAllAnnotations } from '../../services/annotationStorage';
 import {
   calculatePeriodStats,
   get7DayActivityChartData,
@@ -23,9 +23,8 @@ import {
   calculateAnnotationDepth,
   formatWordsCount,
   formatDuration,
-  toLocalDateString,
-} from '../services/metricsService';
-import { FONTS, SPACING, TYPOGRAPHY } from '../constants/theme';
+} from '../../services/metricsService';
+import { FONTS, SPACING, TYPOGRAPHY } from '../../constants/theme';
 
 const PERIOD_OPTIONS = [
   { id: 'today', label: 'Today' },
@@ -33,8 +32,7 @@ const PERIOD_OPTIONS = [
   { id: 'month', label: 'This Month' },
 ];
 
-export default function MetricsScreen() {
-  const router = useRouter();
+export default function MetricsTabScreen() {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useAppTheme();
 
@@ -45,35 +43,36 @@ export default function MetricsScreen() {
     library,
     readingProgress,
     recentReads,
+    annotationsVersion,
   } = useReaderStore();
 
   const [selectedPeriod, setSelectedPeriod] = useState('week');
   const [allAnnotationsList, setAllAnnotationsList] = useState([]);
 
-  // Fetch real-time annotations on mount for accurate lifetime Marginalia and Density calculations
-  useEffect(() => {
-    let isMounted = true;
-    async function loadAnnotations() {
-      try {
-        const all = await getAllAnnotations();
-        const flatList = [];
-        Object.values(all || {}).forEach((bookList) => {
-          if (Array.isArray(bookList)) {
-            flatList.push(...bookList);
-          }
-        });
-        if (isMounted) {
-          setAllAnnotationsList(flatList);
+  const loadAnnotations = useCallback(async () => {
+    try {
+      const all = await getAllAnnotations();
+      const flatList = [];
+      Object.values(all || {}).forEach((bookList) => {
+        if (Array.isArray(bookList)) {
+          flatList.push(...bookList);
         }
-      } catch (e) {
-        console.warn('[MetricsScreen] Error loading annotations:', e);
-      }
+      });
+      setAllAnnotationsList(flatList);
+    } catch (e) {
+      console.warn('[MetricsTabScreen] Error loading annotations:', e);
     }
-    loadAnnotations();
-    return () => {
-      isMounted = false;
-    };
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadAnnotations();
+    }, [loadAnnotations])
+  );
+
+  useEffect(() => {
+    loadAnnotations();
+  }, [annotationsVersion, loadAnnotations]);
 
   // ── 1. Period Aggregates (Strict sumWords / sumSeconds WPM) ─────────────────
   const periodStats = useMemo(() => {
@@ -102,7 +101,6 @@ export default function MetricsScreen() {
     });
 
     const finalWords = Math.max(words, totalWpmWordsRead || 0);
-    // If pages are 0 but words were read, estimate ~250 words/page
     const finalPages = pages > 0 ? pages : Math.round(finalWords / 250);
 
     return {
@@ -123,7 +121,6 @@ export default function MetricsScreen() {
 
   // ── 6. Active Book Completion ETA ──────────────────────────────────────────
   const bookEta = useMemo(() => {
-    // Find most recently active in-progress book
     let activeBook = null;
     const inProgress = (library || []).filter((b) => {
       const p = readingProgress[b.id];
@@ -131,7 +128,6 @@ export default function MetricsScreen() {
     });
 
     if (inProgress.length > 0) {
-      // Sort by lastReadTimestamp
       inProgress.sort((a, b) => {
         const timeA = new Date(readingProgress[a.id]?.lastReadTimestamp || 0).getTime();
         const timeB = new Date(readingProgress[b.id]?.lastReadTimestamp || 0).getTime();
@@ -156,33 +152,23 @@ export default function MetricsScreen() {
     return calculateAnnotationDepth(allAnnotationsList, lifetimePages);
   }, [allAnnotationsList, lifetimePages]);
 
+  const scrollBottomClearance = Math.max(insets.bottom, 16) + 120;
+
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
       <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
 
-      {/* ── Top Header with Back Navigation & Serif Title ────────────────────── */}
-      <View style={[styles.header, { paddingTop: insets.top + 8, borderBottomColor: colors.hairline }]}>
-        <View style={styles.headerTopRow}>
-          <TouchableOpacity
-            style={styles.backButton}
-            onPress={() => router.back()}
-            activeOpacity={0.7}
-            hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
-          >
-            <Ionicons name="chevron-back" size={24} color={colors.ink} />
-          </TouchableOpacity>
-
-          <View style={styles.headerTitles}>
-            <Text style={[styles.screenTitle, { color: colors.ink }]} allowFontScaling={false}>
-              Reading Metrics
-            </Text>
-            <Text style={[styles.screenSubtitle, { color: colors.secondary }]} allowFontScaling={false}>
-              Quiet analytics and craft insights
-            </Text>
-          </View>
+      {/* ── Top Header: Serif Title + Segmented Period Selector ──────────────── */}
+      <View style={[styles.header, { paddingTop: insets.top + 16, borderBottomColor: colors.hairline }]}>
+        <View style={styles.headerTitles}>
+          <Text style={[styles.screenTitle, { color: colors.ink }]} allowFontScaling={false}>
+            Metrics
+          </Text>
+          <Text style={[styles.screenSubtitle, { color: colors.secondary }]} allowFontScaling={false}>
+            Quiet analytics and craft insights
+          </Text>
         </View>
 
-        {/* ── Segmented Period Selector ─────────────────────────────────────── */}
         <View style={[styles.periodSegmentContainer, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
           {PERIOD_OPTIONS.map((opt) => {
             const isSelected = selectedPeriod === opt.id;
@@ -197,12 +183,21 @@ export default function MetricsScreen() {
                 activeOpacity={0.75}
               >
                 <Text
+                  numberOfLines={1}
+                  ellipsizeMode="clip"
+                  allowFontScaling={false}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.85}
                   style={[
                     styles.periodSegmentText,
-                    { color: isSelected ? colors.accent : colors.secondary },
+                    {
+                      color: isSelected ? colors.accent : colors.secondary,
+                      includeFontPadding: false,
+                      flexShrink: 0,
+                      letterSpacing: 0,
+                    },
                     isSelected && styles.periodSegmentTextActive,
                   ]}
-                  allowFontScaling={false}
                 >
                   {opt.label}
                 </Text>
@@ -215,13 +210,13 @@ export default function MetricsScreen() {
       {/* ── Metrics Dashboard Scroll Content ─────────────────────────────────── */}
       <ScrollView
         style={styles.scrollView}
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 48 }]}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: scrollBottomClearance }]}
         showsVerticalScrollIndicator={false}
       >
         {/* ── CARD 1: Time Read + 7-Day Activity Chart ────────────────────────── */}
         <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
           <View style={styles.cardHeaderRow}>
-            <View>
+            <View style={{ flex: 1, paddingRight: 8 }}>
               <Text style={[styles.cardSectionLabel, { color: colors.secondary }]} allowFontScaling={false}>
                 TIME READ • {selectedPeriod === 'today' ? 'TODAY' : (selectedPeriod === 'week' ? 'LAST 7 DAYS' : 'LAST 30 DAYS')}
               </Text>
@@ -230,9 +225,14 @@ export default function MetricsScreen() {
               </Text>
             </View>
 
-            <View style={[styles.badgePill, { backgroundColor: colors.activeTint }]}>
+            <View style={[styles.badgePill, { backgroundColor: colors.activeTint, flexShrink: 0 }]}>
               <Ionicons name="time-outline" size={14} color={colors.accent} style={{ marginRight: 4 }} />
-              <Text style={[styles.badgePillText, { color: colors.accent }]} allowFontScaling={false}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="clip"
+                allowFontScaling={false}
+                style={[styles.badgePillText, { color: colors.accent }]}
+              >
                 {selectedPeriod === 'today'
                   ? 'Active today'
                   : `${periodStats.dailyAvgMinutes}m / day avg`}
@@ -260,7 +260,6 @@ export default function MetricsScreen() {
 
                 return (
                   <View key={item.dateStr} style={styles.barColumn}>
-                    {/* Minutes label above bar */}
                     <Text
                       style={[
                         styles.barMinutesText,
@@ -272,7 +271,6 @@ export default function MetricsScreen() {
                       {hasReading ? `${item.minutes}m` : '—'}
                     </Text>
 
-                    {/* Bar track and fill */}
                     <View style={[styles.barTrack, { backgroundColor: colors.track || colors.hairline }]}>
                       <View
                         style={[
@@ -287,7 +285,6 @@ export default function MetricsScreen() {
                       />
                     </View>
 
-                    {/* Day label underneath */}
                     <Text
                       style={[
                         styles.barDayLetter,
@@ -321,7 +318,6 @@ export default function MetricsScreen() {
           </Text>
 
           <View style={styles.wpmStatsRow}>
-            {/* Window WPM */}
             <View style={styles.wpmColumn}>
               <Text style={[styles.wpmValue, { color: colors.ink }]} allowFontScaling={false}>
                 {periodStats.wpm > 0 ? periodStats.wpm : '—'}
@@ -334,10 +330,8 @@ export default function MetricsScreen() {
               </Text>
             </View>
 
-            {/* Vertical Hairline Divider */}
             <View style={[styles.verticalDivider, { backgroundColor: colors.hairline }]} />
 
-            {/* Peak WPM */}
             <View style={styles.wpmColumn}>
               <Text style={[styles.wpmValue, { color: colors.ink }]} allowFontScaling={false}>
                 {periodStats.peakWpm > 0 ? periodStats.peakWpm : '—'}
@@ -371,7 +365,6 @@ export default function MetricsScreen() {
                 “{bookEta.bookTitle}”
               </Text>
 
-              {/* Progress track */}
               <View style={[styles.etaProgressTrack, { backgroundColor: colors.track || colors.hairline }]}>
                 <View
                   style={[
@@ -403,19 +396,18 @@ export default function MetricsScreen() {
             <View style={styles.etaEmptyBox}>
               <Ionicons name="book-outline" size={24} color={colors.secondary} style={{ marginBottom: 6 }} />
               <Text style={[styles.etaEmptyText, { color: colors.secondary }]}>
-                Open a document in your library to unlock page tracking and estimated finish dates.
+                Open a book in your library to unlock page tracking and estimated finish dates.
               </Text>
             </View>
           )}
         </View>
 
-        {/* ── SECTION 4: Writer & Deep-Reader Craft Insights (2-Column Grid) ────── */}
+        {/* ── SECTION 4: Deep-Reader Craft Insights (2-Column Grid) ─────────────── */}
         <Text style={[styles.gridSectionHeader, { color: colors.secondary }]} allowFontScaling={false}>
           DEEP-READER CRAFT INSIGHTS
         </Text>
 
         <View style={styles.insightGrid}>
-          {/* Lifetime Words */}
           <View style={[styles.gridCard, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
             <View style={styles.gridCardIconWrap}>
               <Ionicons name="document-text-outline" size={18} color={colors.accent} />
@@ -431,7 +423,6 @@ export default function MetricsScreen() {
             </Text>
           </View>
 
-          {/* Lifetime Pages */}
           <View style={[styles.gridCard, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
             <View style={styles.gridCardIconWrap}>
               <Ionicons name="layers-outline" size={18} color={colors.accent} />
@@ -447,7 +438,6 @@ export default function MetricsScreen() {
             </Text>
           </View>
 
-          {/* Highlight Density */}
           <View style={[styles.gridCard, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
             <View style={styles.gridCardIconWrap}>
               <Ionicons name="color-wand-outline" size={18} color={colors.accent} />
@@ -463,7 +453,6 @@ export default function MetricsScreen() {
             </Text>
           </View>
 
-          {/* Marginalia Rate */}
           <View style={[styles.gridCard, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
             <View style={styles.gridCardIconWrap}>
               <Ionicons name="create-outline" size={18} color={colors.accent} />
@@ -481,25 +470,29 @@ export default function MetricsScreen() {
         </View>
 
         {/* ── SECTION 5: Consistency & Peak Focus Window Cards ────────────────── */}
-        {/* Streak Card */}
         <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.hairline, marginTop: 4 }]}>
           <View style={styles.cardHeaderRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, paddingRight: 8 }}>
               <View style={[styles.iconCircle, { backgroundColor: colors.activeTint, marginRight: 12 }]}>
                 <Ionicons name="flame" size={20} color={colors.highlight || '#D97706'} />
               </View>
-              <View>
-                <Text style={[styles.cardSectionLabel, { color: colors.secondary }]} allowFontScaling={false}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.cardSectionLabel, { color: colors.secondary }]} allowFontScaling={false} numberOfLines={1}>
                   READING RHYTHM
                 </Text>
-                <Text style={[styles.focusCardTitle, { color: colors.ink }]} allowFontScaling={false}>
+                <Text style={[styles.focusCardTitle, { color: colors.ink }]} allowFontScaling={false} numberOfLines={2}>
                   {streak} {streak === 1 ? 'Day Streak' : 'Days Streak'}
                 </Text>
               </View>
             </View>
 
-            <View style={[styles.badgePill, { backgroundColor: colors.activeTint }]}>
-              <Text style={[styles.badgePillText, { color: colors.accent }]} allowFontScaling={false}>
+            <View style={[styles.badgePill, { backgroundColor: colors.activeTint, flexShrink: 0 }]}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="clip"
+                allowFontScaling={false}
+                style={[styles.badgePillText, { color: colors.accent }]}
+              >
                 Min. 5m / day
               </Text>
             </View>
@@ -512,26 +505,30 @@ export default function MetricsScreen() {
           </Text>
         </View>
 
-        {/* Peak Focus Window Card */}
         <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.hairline }]}>
           <View style={styles.cardHeaderRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, paddingRight: 8 }}>
               <View style={[styles.iconCircle, { backgroundColor: colors.activeTint, marginRight: 12 }]}>
                 <Ionicons name={peakFocus.icon || 'sunny-outline'} size={20} color={colors.accent} />
               </View>
-              <View>
-                <Text style={[styles.cardSectionLabel, { color: colors.secondary }]} allowFontScaling={false}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.cardSectionLabel, { color: colors.secondary }]} allowFontScaling={false} numberOfLines={1}>
                   PEAK FOCUS WINDOW
                 </Text>
-                <Text style={[styles.focusCardTitle, { color: colors.ink }]} allowFontScaling={false}>
+                <Text style={[styles.focusCardTitle, { color: colors.ink }]} allowFontScaling={false} numberOfLines={2}>
                   {peakFocus.label} ({peakFocus.timeRange})
                 </Text>
               </View>
             </View>
 
             {peakFocus.percent > 0 && (
-              <View style={[styles.badgePill, { backgroundColor: colors.activeTint }]}>
-                <Text style={[styles.badgePillText, { color: colors.accent }]} allowFontScaling={false}>
+              <View style={[styles.badgePill, { backgroundColor: colors.activeTint, flexShrink: 0 }]}>
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="clip"
+                  allowFontScaling={false}
+                  style={[styles.badgePillText, { color: colors.accent }]}
+                >
                   {peakFocus.percent}% of reading
                 </Text>
               </View>
@@ -542,7 +539,6 @@ export default function MetricsScreen() {
             Your reading activity concentrates most heavily during the {peakFocus.label.toLowerCase()} hours.
           </Text>
 
-          {/* Time of day mini-distribution breakdown */}
           <View style={[styles.timeOfDayDistribution, { borderTopColor: colors.hairline }]}>
             {[
               { id: 'morning', label: 'Morning', sub: '5–12' },
@@ -579,27 +575,11 @@ const styles = StyleSheet.create({
     paddingBottom: 14,
     borderBottomWidth: 1,
   },
-  headerTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 14,
-  },
-  backButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 10,
-    marginLeft: -4,
-  },
   headerTitles: {
-    flex: 1,
+    marginBottom: 14,
   },
   screenTitle: {
     ...TYPOGRAPHY.screenTitle,
-    fontSize: 26,
-    lineHeight: 32,
   },
   screenSubtitle: {
     fontFamily: FONTS.sansRegular,
@@ -627,6 +607,9 @@ const styles = StyleSheet.create({
   periodSegmentText: {
     fontFamily: FONTS.sansRegular,
     fontSize: 13,
+    includeFontPadding: false,
+    flexShrink: 0,
+    letterSpacing: 0,
   },
   periodSegmentTextActive: {
     fontFamily: FONTS.sansMedium,
@@ -674,6 +657,9 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.sansMedium,
     fontSize: 12,
     fontWeight: '600',
+    includeFontPadding: false,
+    flexShrink: 0,
+    letterSpacing: 0,
   },
   chartContainer: {
     marginTop: 18,
@@ -757,7 +743,8 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.sansMedium,
     fontSize: 11,
     fontWeight: '600',
-    letterSpacing: 0.6,
+    letterSpacing: 0,
+    includeFontPadding: false,
     marginTop: 2,
   },
   wpmDescription: {
@@ -866,7 +853,8 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.sansMedium,
     fontSize: 10.5,
     fontWeight: '600',
-    letterSpacing: 0.6,
+    letterSpacing: 0,
+    includeFontPadding: false,
     marginTop: 2,
   },
   gridCardMeta: {

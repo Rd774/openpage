@@ -1,6 +1,8 @@
 import React, { useEffect } from 'react';
+import { View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { Stack } from 'expo-router';
+import * as SystemUI from 'expo-system-ui';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import {
   useFonts,
@@ -33,8 +35,14 @@ function AppContent() {
     hydrate();
   }, []);
 
+  useEffect(() => {
+    if (colors?.background) {
+      SystemUI.setBackgroundColorAsync(colors.background).catch(() => {});
+    }
+  }, [colors?.background]);
+
   return (
-    <>
+    <View style={{ flex: 1, backgroundColor: colors.background || colors.screenBg }}>
       <StatusBar style={colors.statusBar} />
       <Stack
         screenOptions={{
@@ -44,8 +52,6 @@ function AppContent() {
         }}
       >
         <Stack.Screen name="index" options={{ headerShown: false }} />
-        <Stack.Screen name="settings" options={{ headerShown: false }} />
-        <Stack.Screen name="metrics" options={{ headerShown: false, presentation: 'card' }} />
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="book/[id]" options={{ headerShown: false, presentation: 'card' }} />
         <Stack.Screen
@@ -53,7 +59,7 @@ function AppContent() {
           options={{ headerShown: false, presentation: 'fullScreenModal' }}
         />
       </Stack>
-    </>
+    </View>
   );
 }
 

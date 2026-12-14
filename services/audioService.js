@@ -1,40 +1,71 @@
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 
 let playerInstance = null;
-let isAudioModeSet = false;
+let isAudioModeConfigured = false;
+let audioModePromise = null;
 
 const PAGE_TURN_SOUND = require('../assets/page-turn.mp3');
 
+const PAGE_TURN_AUDIO_MODE = {
+  interruptionModeAndroid: 'mixWithOthers',
+  interruptionMode: 'mixWithOthers',
+  playsInSilentMode: false,
+  shouldPlayInBackground: false,
+};
+
 /**
- * Configure audio mode once so page-turn sound can play cleanly
+ * Configures expo-audio session mode so short page-turn effects overlay
+ * quietly over background music without interrupting or ducking external apps.
  */
-async function ensureAudioMode() {
-  if (isAudioModeSet) return;
-  try {
-    if (typeof setAudioModeAsync === 'function') {
-      await setAudioModeAsync({
-        playsInSilentMode: true,
-        shouldDuckAndroid: true,
-        staysActiveInBackground: false,
-      });
-      isAudioModeSet = true;
-    }
-  } catch (err) {
-    console.warn('[audioService] Failed to set audio mode:', err?.message || err);
+export async function ensureAudioMode(forceRefresh = false) {
+  if (isAudioModeConfigured && !forceRefresh) {
+    return true;
   }
+
+  if (audioModePromise && !forceRefresh) {
+    return audioModePromise;
+  }
+
+  audioModePromise = (async () => {
+    try {
+      if (typeof setAudioModeAsync === 'function') {
+        await setAudioModeAsync(PAGE_TURN_AUDIO_MODE);
+        isAudioModeConfigured = true;
+        return true;
+      }
+      return false;
+    } catch (err) {
+      isAudioModeConfigured = false;
+      console.warn('[audioService] Failed to configure audio mode:', err?.message || err);
+      return false;
+    } finally {
+      audioModePromise = null;
+    }
+  })();
+
+  return audioModePromise;
+}
+
+// Configure audio mode eagerly on module initialization (never throws)
+try {
+  ensureAudioMode().catch(() => {});
+} catch {
+  // Safe fallback if audio native module is unavailable
 }
 
 /**
- * Loads and caches the page-turn sound player instance
+ * Loads and caches the page-turn sound player instance at subtle 0.45 volume.
  */
 function getPlayerInstance() {
   if (playerInstance) return playerInstance;
   try {
     ensureAudioMode().catch(() => {});
     if (typeof createAudioPlayer === 'function') {
-      playerInstance = createAudioPlayer(PAGE_TURN_SOUND);
+      playerInstance = createAudioPlayer(PAGE_TURN_SOUND, {
+        keepAudioSessionActive: false,
+      });
       if (playerInstance) {
-        playerInstance.volume = 0.5;
+        playerInstance.volume = 0.45;
       }
       return playerInstance;
     }
@@ -46,16 +77,18 @@ function getPlayerInstance() {
 }
 
 /**
- * Plays the crisp page turn sound using expo-audio.
- * Resets playhead with player.seekTo(0) followed by player.play()
- * so consecutive page turns play reliably.
+ * Plays the subtle page-turn sound overlaid cleanly over any active background audio.
+ * Ensures audio mode stays 'mixWithOthers', seeks to start, and plays at 0.45 volume.
  */
 export async function playPageTurnSound() {
   try {
+    await ensureAudioMode(true);
+
     const player = getPlayerInstance();
     if (!player) return;
 
     try {
+      player.volume = 0.45;
       if (typeof player.seekTo === 'function') {
         player.seekTo(0);
       }
@@ -71,7 +104,7 @@ export async function playPageTurnSound() {
 }
 
 /**
- * Cleans up and releases the cached player instance on unmount
+ * Cleans up and releases the cached player instance on unmount.
  */
 export async function unloadPageTurnSound() {
   try {

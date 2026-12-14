@@ -269,7 +269,7 @@ export function calculateBookEta(activeBook, readingProgress = {}, userWpm = 220
   const estimatedDays = Math.max(1, Math.ceil(remainingMinutes / effectiveDailyMinutes));
 
   return {
-    bookTitle: activeBook.title || 'Document',
+    bookTitle: (activeBook.title && activeBook.title !== 'Document') ? activeBook.title : 'Saved Book',
     currentPage,
     totalPages,
     remainingPages,
